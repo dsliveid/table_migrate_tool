@@ -1,4 +1,4 @@
-import os
+﻿import os
 import sys
 import tempfile
 import zipfile
@@ -96,7 +96,7 @@ class TestExportFeature(unittest.TestCase):
         u = UUID("12345678-1234-5678-1234-567812345678")
         self.assertEqual(format_sql_literal(u), "'12345678-1234-5678-1234-567812345678'")
 
-    @patch("src.db.exporter.MSSQLConnection")
+    @patch("src.db.exporter.DatabaseConnection")
     @patch("src.db.exporter.DatabaseMetadataExtractor")
     def test_export_engine_single_sql(self, mock_extractor_cls, mock_conn_cls):
         """测试单个 SQL 脚本文件的导出：表结构、包含数据（多批次+IDENTITY）、视图定义"""
@@ -172,7 +172,7 @@ class TestExportFeature(unittest.TestCase):
             self.assertIn("SET IDENTITY_INSERT [dbo].[Users] OFF;", content)
             self.assertIn("SELECT 123;", content)  # 自定义视图 SQL 生效
 
-    @patch("src.db.exporter.MSSQLConnection")
+    @patch("src.db.exporter.DatabaseConnection")
     @patch("src.db.exporter.DatabaseMetadataExtractor")
     def test_export_engine_zip_archive(self, mock_extractor_cls, mock_conn_cls):
         """测试多表分文件并合并为 ZIP 压缩包的导出"""
@@ -240,6 +240,17 @@ class TestExportFeature(unittest.TestCase):
     def test_export_mode_inference_in_step3(self):
         """测试步骤3智能打包策略推断：纯结构选单SQL，多表包含数据自动选ZIP"""
         export_widget = ExportWidget(storage=self.storage)
+        # 显式注入来源数据源，避免依赖真实库中的生产配置
+        export_widget.all_datasources = [
+            {"id": 1, "name": "TestDS", "db_type": "sqlserver",
+             "host": "127.0.0.1", "port": 1433, "username": "sa", "password": "pwd"}
+        ]
+        # 阻断信号，防止设置选中项时触发 _on_src_ds_changed 而发起真实连接
+        export_widget.combo_src_ds.blockSignals(True)
+        export_widget.combo_src_ds.clear()
+        export_widget.combo_src_ds.addItem("TestDS", 1)
+        export_widget.combo_src_ds.setCurrentIndex(0)
+        export_widget.combo_src_ds.blockSignals(False)
 
         # 1. 模拟选中多个表，且多表均包含数据
         objects_with_multi_data = [
@@ -304,25 +315,38 @@ class TestExportFeature(unittest.TestCase):
 
     def test_export_widget_load_databases_and_objects(self):
         """测试 ExportWidget 从数据源加载数据库列表及对象列表（验证无属性缺失）"""
-        export_widget = ExportWidget(storage=self.storage)
+        # 隔离真实数据源与弹窗：避免构造时读到真实库中的生产数据源而发起网络连接，
+        # 同时屏蔽 QMessageBox 在无头测试环境下的阻塞式弹窗
+        with patch("src.gui.export_widget.AppStorage") as mock_storage_cls, \
+             patch("src.gui.export_widget.QMessageBox"):
+            mock_storage = MagicMock()
+            mock_storage.get_datasources.return_value = []
+            mock_storage_cls.return_value = mock_storage
+            export_widget = ExportWidget(storage=mock_storage)
 
         # 模拟数据源
         fake_ds = {"id": 1, "name": "TestDS", "host": "127.0.0.1", "port": 1433, "user": "sa", "password": "pwd"}
         export_widget.all_datasources = [fake_ds]
+        # 阻断信号，避免下拉项变更触发真实连接
+        export_widget.combo_src_ds.blockSignals(True)
         export_widget.combo_src_ds.clear()
         export_widget.combo_src_ds.addItem("TestDS", 1)
+        export_widget.combo_src_ds.blockSignals(False)
 
         # 1. 模拟 conn.get_databases
-        with patch("src.gui.export_widget.MSSQLConnection") as mock_conn_cls:
+        with patch("src.gui.export_widget.DatabaseConnection") as mock_conn_cls:
             mock_conn = MagicMock()
             mock_conn.get_databases.return_value = ["master", "test_db"]
             mock_conn_cls.return_value.__enter__.return_value = mock_conn
 
             export_widget._load_src_databases()
-            self.assertEqual(export_widget.combo_src_db.get_databases(), ["master", "test_db"])
+            self.assertEqual(
+                [export_widget.combo_src_db.itemText(i) for i in range(export_widget.combo_src_db.count())],
+                ["master", "test_db"],
+            )
 
         # 2. 模拟 extractor.list_objects
-        with patch("src.gui.export_widget.MSSQLConnection") as mock_conn_cls, \
+        with patch("src.gui.export_widget.DatabaseConnection") as mock_conn_cls, \
              patch("src.gui.export_widget.DatabaseMetadataExtractor") as mock_extractor_cls:
             mock_conn = MagicMock()
             mock_conn_cls.return_value.__enter__.return_value = mock_conn
@@ -360,7 +384,7 @@ class TestExportFeature(unittest.TestCase):
         self.assertFalse(export_widget.chk_drop.isChecked())
         self.assertFalse(export_widget.chk_skip.isChecked())
 
-    @patch("src.db.exporter.MSSQLConnection")
+    @patch("src.db.exporter.DatabaseConnection")
     @patch("src.db.exporter.DatabaseMetadataExtractor")
     def test_export_engine_skip_if_exists(self, mock_extractor_cls, mock_conn_cls):
         """测试如果存在则跳过创建 (include_skip=True) 生成的 T-SQL"""

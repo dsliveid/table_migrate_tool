@@ -10,7 +10,14 @@ from uuid import UUID
 from typing import List, Dict, Any, Optional, Callable
 from dataclasses import dataclass, field
 
-from .connection import MSSQLConnection
+from .connection import DatabaseConnection, MSSQLConnection  # MSSQLConnection 为向后兼容别名
+from .dialects import (
+    DB_TYPE_MYSQL,
+    DB_TYPE_POSTGRESQL,
+    DB_TYPE_SQLSERVER,
+    get_dialect,
+    normalize_db_type,
+)
 from .metadata import DatabaseMetadataExtractor, TableMetadata, ViewMetadata
 from .generator import DDLGenerator
 
@@ -87,6 +94,8 @@ class ExportEngine:
         self.config = config
         self.signals = signals or ExportProgressSignal()
         self.is_cancelled = False
+        self.source_db_type = normalize_db_type((config.source_ds or {}).get("db_type"))
+        self.source_dialect = get_dialect(self.source_db_type)
 
     def cancel(self):
         self.is_cancelled = True
@@ -109,7 +118,7 @@ class ExportEngine:
         }
 
         self.signals.log("INFO", "=== 导出任务启动 ===")
-        self.signals.log("INFO", f"数据源: {self.config.source_ds.get('name')} [{self.config.source_db}]")
+        self.signals.log("INFO", f"数据源: {self.config.source_ds.get('name')} [{self.config.source_db}] ({self.source_dialect.display_name})")
         self.signals.log("INFO", f"导出模式: {'单 SQL 文件' if self.config.export_mode == 'single_sql' else '多表独立脚本打包 ZIP'}")
         self.signals.log("INFO", f"目标输出路径: {self.config.output_path}")
         self.signals.log("INFO", f"待导出对象: {len(self.config.objects)} 项")
@@ -119,7 +128,7 @@ class ExportEngine:
         if out_dir and not os.path.exists(out_dir):
             os.makedirs(out_dir, exist_ok=True)
 
-        source_conn = MSSQLConnection(self.config.source_ds, database=self.config.source_db)
+        source_conn = DatabaseConnection(self.config.source_ds, database=self.config.source_db)
 
         try:
             source_conn.connect()
@@ -164,6 +173,48 @@ class ExportEngine:
         self.signals.finish(summary["success"], summary)
         return summary
 
+    def _build_use_statement(self, db_name: str) -> str:
+        """按源方言生成切换数据库的语句（PG 无 USE 概念，返回空串）。"""
+        if self.source_db_type == DB_TYPE_POSTGRESQL:
+            return ""
+        if self.source_db_type == DB_TYPE_MYSQL:
+            return f"USE `{db_name}`;"
+        return f"USE [{db_name}];\nGO"
+
+    def _go(self) -> str:
+        """批处理分隔符：仅 SQL Server 使用 GO。"""
+        return "GO" if self.source_db_type == DB_TYPE_SQLSERVER else ""
+
+    @staticmethod
+    def _extract_index_name(index_stmt: str) -> str:
+        """从 CREATE INDEX 语句中提取索引名（去掉标识符引号）。"""
+        import re
+        m = re.search(r"INDEX\s+(.+?)\s+ON\s", index_stmt, re.IGNORECASE | re.DOTALL)
+        if not m:
+            return ""
+        raw = m.group(1).strip()
+        return raw.strip("[]\"`")
+
+    @staticmethod
+    def _build_extended_property_guard(
+        stmt: str, full_name: str, schema: str, table: str
+    ) -> Optional[str]:
+        """为 sp_addextendedproperty 生成 IF NOT EXISTS 存在性判断前缀。"""
+        import re
+        # 判断是表级还是列级注释
+        col_match = re.search(r"@level2name\s*=\s*N?'([^']*)'", stmt, re.IGNORECASE)
+        if col_match:
+            col = col_match.group(1)
+            return (
+                "IF NOT EXISTS (SELECT 1 FROM sys.fn_listextendedproperty("
+                f"N'MS_Description', N'SCHEMA', N'{schema}', N'TABLE', N'{table}', "
+                f"N'COLUMN', N'{col}'))\n"
+            )
+        return (
+            "IF NOT EXISTS (SELECT 1 FROM sys.fn_listextendedproperty("
+            f"N'MS_Description', N'SCHEMA', N'{schema}', N'TABLE', N'{table}', NULL, NULL))\n"
+        )
+
     # ---------------- 单 SQL 文件导出 ----------------
     def _execute_single_sql_export(
         self,
@@ -180,14 +231,17 @@ class ExportEngine:
         with open(target_path, "w", encoding="utf-8-sig") as f:
             # 写入全局头部注释
             now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            dialect_name = self.source_dialect.display_name
             f.write(f"-- ========================================================\n")
-            f.write(f"-- SQL Server 表结构与数据导出脚本\n")
-            f.write(f"-- 来源数据库: [{self.config.source_db}]\n")
+            f.write(f"-- {dialect_name} 表结构与数据导出脚本\n")
+            f.write(f"-- 来源数据库: {self.source_db_type}:{self.config.source_db}\n")
             f.write(f"-- 导出生成时间: {now_str}\n")
             f.write(f"-- 表总数: {len(tables)} 张, 视图总数: {len(views)} 个\n")
             f.write(f"-- ========================================================\n\n")
-            f.write(f"USE [{self.config.source_db}];\n")
-            f.write(f"GO\n\n")
+            use_stmt = self._build_use_statement(self.config.source_db)
+            if use_stmt:
+                f.write(use_stmt)
+                f.write("\n\n")
 
             # 1. 导出表结构及数据
             for item in tables:
@@ -250,10 +304,11 @@ class ExportEngine:
         summary: Dict[str, Any]
     ):
         current_item = 0
-        temp_dir = tempfile.mkdtemp(prefix="export_mssql_")
+        temp_dir = tempfile.mkdtemp(prefix="export_db_")
+        dialect_name = self.source_dialect.display_name
         manifest_lines = [
-            f"SQL Server 导出清单摘要",
-            f"来源数据库: [{self.config.source_db}]",
+            f"{dialect_name} 导出清单摘要",
+            f"来源数据库: {self.config.source_db}",
             f"导出时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
             f"导出对象总数: {total_items}",
             "",
@@ -266,25 +321,27 @@ class ExportEngine:
                 if self.is_cancelled:
                     break
                 current_item += 1
-                schema = item.get("schema", "dbo")
+                schema = item.get("schema", "")
                 name = item["name"]
                 export_data = bool(item.get("export_data") or item.get("migrate_data", False))
-                self.signals.progress(current_item, total_items, f"正在生成表脚本 [{schema}].[{name}]...")
+                self.signals.progress(current_item, total_items, f"正在生成表脚本 {schema}.{name}...")
 
-                table_filename = f"{schema}.{name}.sql"
+                table_filename = f"{schema}.{name}.sql" if schema else f"{name}.sql"
                 table_filepath = os.path.join(temp_dir, table_filename)
 
                 try:
                     with open(table_filepath, "w", encoding="utf-8-sig") as f:
-                        f.write(f"-- 表脚本: [{schema}].[{name}]\n")
+                        f.write(f"-- 表脚本: {schema}.{name}\n")
                         f.write(f"-- 包含数据: {'是' if export_data else '否'}\n")
-                        f.write(f"USE [{self.config.source_db}];\nGO\n\n")
+                        use_stmt = self._build_use_statement(self.config.source_db)
+                        if use_stmt:
+                            f.write(use_stmt + "\n\n")
                         rows = self._export_table_to_stream(extractor, conn, schema, name, export_data, f)
-                    
+
                     summary["tables_processed"] += 1
                     summary["success_count"] += 1
                     summary["total_rows_exported"] += rows
-                    manifest_lines.append(f"- [{schema}].[{name}]: {table_filename} ({'含数据 ' + str(rows) + ' 行' if export_data else '仅结构'})")
+                    manifest_lines.append(f"- {schema}.{name}: {table_filename} ({'含数据 ' + str(rows) + ' 行' if export_data else '仅结构'})")
                 except Exception as e:
                     summary["tables_processed"] += 1
                     summary["failed_count"] += 1
@@ -302,13 +359,15 @@ class ExportEngine:
 
                 with open(views_filepath, "w", encoding="utf-8-sig") as f:
                     f.write(f"-- 视图汇总脚本 (共 {len(views)} 个)\n")
-                    f.write(f"USE [{self.config.source_db}];\nGO\n\n")
+                    use_stmt = self._build_use_statement(self.config.source_db)
+                    if use_stmt:
+                        f.write(use_stmt + "\n\n")
 
                     for v_item in views:
                         if self.is_cancelled:
                             break
                         current_item += 1
-                        v_schema = v_item.get("schema", "dbo")
+                        v_schema = v_item.get("schema", "")
                         v_name = v_item["name"]
                         custom_sql = v_item.get("custom_sql")
                         self.signals.progress(current_item, total_items, f"正在生成视图脚本 [{v_schema}].[{v_name}]...")
@@ -352,101 +411,113 @@ class ExportEngine:
     def _export_table_to_stream(
         self,
         extractor: DatabaseMetadataExtractor,
-        conn: MSSQLConnection,
+        conn: DatabaseConnection,
         schema: str,
         name: str,
         export_data: bool,
         f
     ) -> int:
         table = extractor.extract_table(schema, name)
+        dialect = self.source_dialect
+        tgt_db = self.source_db_type
+        go = self._go()
+        go_line = f"\nGO\n\n" if go else "\n\n"
+        full = table.full_name
 
         f.write(f"-- --------------------------------------------------------\n")
-        f.write(f"-- 表: {table.full_name}\n")
+        f.write(f"-- 表: {full}\n")
         f.write(f"-- --------------------------------------------------------\n")
 
         # 1. DROP 语句（若配置启用）
         if self.config.include_drop:
-            f.write(f"IF OBJECT_ID(N'{table.full_name}', 'U') IS NOT NULL\n")
-            f.write(f"    DROP TABLE {table.full_name};\n")
-            f.write(f"GO\n\n")
+            f.write(dialect.drop_table_sql(schema or None, name))
+            f.write(go_line)
 
         # 2. CREATE TABLE 语句
-        create_stmts = DDLGenerator.generate_create_table(table)
-        create_table_sql = create_stmts[0].strip() if create_stmts else ""
+        create_stmts = DDLGenerator.generate_create_table(table, target_db_type=tgt_db)
+        # 第一条是与表结构直接相关的 CREATE TABLE（PG 可能前置 CREATE SCHEMA）
+        create_table_sql = ""
+        tail_stmts = []
+        for stmt in create_stmts:
+            if stmt.upper().lstrip().startswith("CREATE TABLE"):
+                create_table_sql = stmt.strip()
+            elif create_table_sql:
+                tail_stmts.append(stmt)
 
         if self.config.include_skip:
-            f.write(f"IF OBJECT_ID(N'{table.full_name}', 'U') IS NULL\n")
-            f.write("BEGIN\n")
-            f.write(f"{create_table_sql}\n")
-            f.write("END\nGO\n\n")
+            if tgt_db == DB_TYPE_SQLSERVER:
+                f.write(f"IF OBJECT_ID(N'{full}', 'U') IS NULL\nBEGIN\n{create_table_sql}\nEND")
+                f.write(go_line)
+            elif tgt_db == DB_TYPE_MYSQL:
+                f.write(f"CREATE TABLE IF NOT EXISTS {full} (\n")
+                # 复用生成语句，替换头部以保留 IF NOT EXISTS
+                body = create_table_sql.split("(", 1)[1] if "(" in create_table_sql else ""
+                f.write(body)
+                f.write(go_line)
+            else:
+                f.write(create_table_sql.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1))
+                f.write(go_line)
         else:
             if create_table_sql:
-                f.write(f"{create_table_sql}\nGO\n\n")
+                f.write(f"{create_table_sql}")
+                f.write(go_line)
 
-        # 3. 辅助索引生成 (排除主键)
-        if self.config.include_indexes:
-            for idx in table.indexes:
-                if idx.is_primary_key or not idx.columns:
+        # 3. 索引与注释等附属语句
+        if tail_stmts:
+            for stmt in tail_stmts:
+                is_index = "INDEX" in stmt.upper() and stmt.upper().lstrip().startswith("CREATE")
+                if not self.config.include_indexes and is_index:
                     continue
-                unique_str = "UNIQUE " if idx.is_unique else ""
-                type_str = idx.type_desc or "NONCLUSTERED"
-                key_cols = [f"[{c[0]}] {'DESC' if c[1] else 'ASC'}" for c in idx.columns]
-                inc_str = f" INCLUDE ({', '.join([f'[{c}]' for c in idx.included_columns])})" if idx.included_columns else ""
-                idx_sql = f"CREATE {unique_str}{type_str} INDEX [{idx.name}] ON {table.full_name} ({', '.join(key_cols)}){inc_str};"
+                if not self.config.include_comments and (
+                    "COMMENT" in stmt.upper() or "sp_addextendedproperty" in stmt.lower()
+                ):
+                    continue
 
-                if self.config.include_skip:
-                    f.write(f"IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE object_id = OBJECT_ID(N'{table.full_name}') AND name = N'{idx.name}')\n")
-                    f.write(f"    {idx_sql}\nGO\n\n")
-                else:
-                    f.write(f"{idx_sql}\nGO\n\n")
+                # SQL Server 的 IF NOT EXISTS 幂等包裹（索引判存在、注释判是否已定义）
+                if self.config.include_skip and tgt_db == DB_TYPE_SQLSERVER:
+                    if is_index:
+                        idx_name = self._extract_index_name(stmt)
+                        f.write(
+                            "IF NOT EXISTS (SELECT 1 FROM sys.indexes "
+                            f"WHERE object_id = OBJECT_ID(N'{full}') AND name = N'{idx_name}')\n"
+                        )
+                        f.write(f"    {stmt}")
+                        f.write(go_line)
+                        continue
+                    if "sp_addextendedproperty" in stmt.lower():
+                        comment_guard = self._build_extended_property_guard(
+                            stmt, full, schema or "dbo", name
+                        )
+                        if comment_guard:
+                            f.write(comment_guard)
+                            f.write(f"    {stmt}")
+                            f.write(go_line)
+                            continue
 
-        # 4. 表与列注释
-        if self.config.include_comments:
-            if table.description:
-                desc_val = table.description.replace("'", "''")
-                table_comment = (
-                    f"EXEC sys.sp_addextendedproperty "
-                    f"@name = N'MS_Description', @value = N'{desc_val}', "
-                    f"@level0type = N'SCHEMA', @level0name = N'{table.schema}', "
-                    f"@level1type = N'TABLE', @level1name = N'{table.name}';"
-                )
-                if self.config.include_skip:
-                    f.write(f"IF NOT EXISTS (SELECT 1 FROM sys.fn_listextendedproperty(N'MS_Description', N'SCHEMA', N'{table.schema}', N'TABLE', N'{table.name}', NULL, NULL))\n")
-                    f.write(f"    {table_comment}\nGO\n\n")
-                else:
-                    f.write(f"{table_comment}\nGO\n\n")
+                f.write(stmt)
+                f.write(go_line)
 
-            for col in table.columns:
-                if col.description:
-                    col_desc = col.description.replace("'", "''")
-                    col_comment = (
-                        f"EXEC sys.sp_addextendedproperty "
-                        f"@name = N'MS_Description', @value = N'{col_desc}', "
-                        f"@level0type = N'SCHEMA', @level0name = N'{table.schema}', "
-                        f"@level1type = N'TABLE', @level1name = N'{table.name}', "
-                        f"@level2type = N'COLUMN', @level2name = N'{col.name}';"
-                    )
-                    if self.config.include_skip:
-                        f.write(f"IF NOT EXISTS (SELECT 1 FROM sys.fn_listextendedproperty(N'MS_Description', N'SCHEMA', N'{table.schema}', N'TABLE', N'{table.name}', N'COLUMN', N'{col.name}'))\n")
-                        f.write(f"    {col_comment}\nGO\n\n")
-                    else:
-                        f.write(f"{col_comment}\nGO\n\n")
-
-        # 5. 数据导出
+        # 4. 数据导出
         total_rows = 0
         if export_data:
             col_names = [col.name for col in table.columns]
             if col_names:
                 has_identity = any(col.is_identity for col in table.columns)
-                cols_bracketed = ", ".join([f"[{c}]" for c in col_names])
+                cols_quoted = ", ".join([dialect.quote(c) for c in col_names])
 
-                if has_identity:
-                    f.write(f"SET IDENTITY_INSERT {table.full_name} ON;\nGO\n\n")
+                identity_off = None
+                if has_identity and dialect.supports_identity_insert():
+                    on_sql = dialect.identity_insert_on_sql(full, col_names)
+                    off_sql = dialect.identity_insert_off_sql(full, col_names)
+                    if on_sql:
+                        f.write(on_sql + go_line)
+                    identity_off = off_sql
 
-                select_sql = f"SELECT {cols_bracketed} FROM {table.full_name}"
+                select_sql = f"SELECT {cols_quoted} FROM {full}"
                 cursor = conn._conn.cursor()
                 try:
                     cursor.execute(select_sql)
+                    chunk_size = 1000 if tgt_db == DB_TYPE_SQLSERVER else 500
                     while True:
                         if self.is_cancelled:
                             break
@@ -463,20 +534,22 @@ class ExportEngine:
                             val_lines.append(f"({', '.join(row_vals)})")
 
                         if val_lines:
-                            # SQL Server 最多支持每个 INSERT 语句插入 1000 行
-                            chunk_size = 1000
                             for i in range(0, len(val_lines), chunk_size):
                                 chunk = val_lines[i:i + chunk_size]
-                                f.write(f"INSERT INTO {table.full_name} ({cols_bracketed}) VALUES\n")
-                                f.write(",\n".join(chunk) + ";\nGO\n\n")
+                                f.write(f"INSERT INTO {full} ({cols_quoted}) VALUES\n")
+                                f.write(",\n".join(chunk) + ";")
+                                f.write(go_line)
                             total_rows += len(val_lines)
                 finally:
-                    cursor.close()
+                    try:
+                        cursor.close()
+                    except Exception:
+                        pass
 
-                if has_identity:
-                    f.write(f"SET IDENTITY_INSERT {table.full_name} OFF;\nGO\n\n")
+                if identity_off:
+                    f.write(identity_off + go_line)
 
-        self.signals.log("INFO", f"表 {table.full_name} 导出完成 ({'结构+数据 ' + str(total_rows) + ' 行' if export_data else '仅结构'})。")
+        self.signals.log("INFO", f"表 {full} 导出完成 ({'结构+数据 ' + str(total_rows) + ' 行' if export_data else '仅结构'})。")
         return total_rows
 
     # ---------------- 单视图导出核心流处理 ----------------
@@ -488,8 +561,13 @@ class ExportEngine:
         custom_sql: Optional[str],
         f
     ):
+        dialect = self.source_dialect
+        tgt_db = self.source_db_type
+        go_line = "\nGO\n\n" if self._go() else "\n\n"
+        label = dialect.quote_full(schema or None, name)
+
         f.write(f"-- --------------------------------------------------------\n")
-        f.write(f"-- 视图: [{schema}].[{name}]\n")
+        f.write(f"-- 视图: {label}\n")
         f.write(f"-- --------------------------------------------------------\n")
 
         if custom_sql and custom_sql.strip():
@@ -507,35 +585,56 @@ class ExportEngine:
 
         # 1. DROP 语句（若配置启用）
         if self.config.include_drop:
-            f.write(f"IF OBJECT_ID(N'[{schema}].[{name}]', 'V') IS NOT NULL\n")
-            f.write(f"    DROP VIEW [{schema}].[{name}];\n")
-            f.write(f"GO\n\n")
+            if tgt_db == DB_TYPE_SQLSERVER:
+                f.write(f"IF OBJECT_ID(N'{label}', 'V') IS NOT NULL\n")
+                f.write(f"    DROP VIEW {label};")
+                f.write(go_line)
+            else:
+                f.write(f"DROP VIEW IF EXISTS {label};")
+                f.write(go_line)
 
         # 2. CREATE VIEW 语句
         if self.config.include_skip:
-            escaped_sql = view_definition.replace("'", "''")
-            f.write(f"IF OBJECT_ID(N'[{schema}].[{name}]', 'V') IS NULL\n")
-            f.write(f"BEGIN\n")
-            f.write(f"    EXEC sp_executesql N'{escaped_sql}';\n")
-            f.write(f"END\nGO\n\n")
+            if tgt_db == DB_TYPE_SQLSERVER:
+                escaped_sql = view_definition.replace("'", "''")
+                f.write(f"IF OBJECT_ID(N'{label}', 'V') IS NULL\n")
+                f.write(f"BEGIN\n")
+                f.write(f"    EXEC sp_executesql N'{escaped_sql}';\n")
+                f.write(f"END")
+                f.write(go_line)
+            else:
+                # MySQL / PostgreSQL 统一使用 CREATE OR REPLACE 天然幂等
+                batches = DDLGenerator._split_sql_batches(view_definition)
+                for b in batches:
+                    f.write(b.strip())
+                    f.write(go_line)
         else:
             batches = DDLGenerator._split_sql_batches(view_definition)
             for b in batches:
-                f.write(b.strip() + "\nGO\n\n")
+                f.write(b.strip())
+                f.write(go_line)
 
         # 3. 视图注释
         if self.config.include_comments and desc:
-            desc_val = desc.replace("'", "''")
-            comment_sql = (
-                f"EXEC sys.sp_addextendedproperty "
-                f"@name = N'MS_Description', @value = N'{desc_val}', "
-                f"@level0type = N'SCHEMA', @level0name = N'{schema}', "
-                f"@level1type = N'VIEW', @level1name = N'{name}';"
-            )
-            if self.config.include_skip:
-                f.write(f"IF NOT EXISTS (SELECT 1 FROM sys.fn_listextendedproperty(N'MS_Description', N'SCHEMA', N'{schema}', N'VIEW', N'{name}', NULL, NULL))\n")
-                f.write(f"    {comment_sql}\nGO\n\n")
+            if tgt_db == DB_TYPE_SQLSERVER:
+                desc_val = desc.replace("'", "''")
+                comment_sql = (
+                    f"EXEC sys.sp_addextendedproperty "
+                    f"@name = N'MS_Description', @value = N'{desc_val}', "
+                    f"@level0type = N'SCHEMA', @level0name = N'{schema}', "
+                    f"@level1type = N'VIEW', @level1name = N'{name}';"
+                )
+                if self.config.include_skip:
+                    f.write(f"IF NOT EXISTS (SELECT 1 FROM sys.fn_listextendedproperty(N'MS_Description', N'SCHEMA', N'{schema}', N'VIEW', N'{name}', NULL, NULL))\n")
+                    f.write(f"    {comment_sql}")
+                    f.write(go_line)
+                else:
+                    f.write(comment_sql)
+                    f.write(go_line)
             else:
-                f.write(f"{comment_sql}\nGO\n\n")
+                comment_sql = dialect.comment_on_table_sql(schema or None, name, desc)
+                if comment_sql:
+                    f.write(comment_sql)
+                    f.write(go_line)
 
-        self.signals.log("INFO", f"视图 [{schema}].[{name}] 导出完成 ({'已使用自定义SQL' if custom_sql else '源库原始定义'})。")
+        self.signals.log("INFO", f"视图 {label} 导出完成 ({'已使用自定义SQL' if custom_sql else '源库原始定义'})。")

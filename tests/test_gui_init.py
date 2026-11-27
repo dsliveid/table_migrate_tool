@@ -94,6 +94,20 @@ class TestGUIComponents(unittest.TestCase):
         win._set_current_step(4)
         self.assertEqual(win.stacked_widget.currentIndex(), 4)
 
+    def test_strategy_truncate_option_and_mapping(self):
+        """验证新增的【仅数据先删后增】策略单选按钮存在且能正确映射/回显"""
+        win = MainWindow()
+        self.assertTrue(hasattr(win, "rb_strategy_truncate"))
+        self.assertIn("先删后增", win.rb_strategy_truncate.text())
+        self.assertIn(win.rb_strategy_truncate, win.strategy_group.buttons())
+
+        win.rb_strategy_truncate.setChecked(True)
+        self.assertEqual(win._get_current_strategy(), "truncate")
+        win.rb_strategy_skip.setChecked(True)
+        self.assertEqual(win._get_current_strategy(), "skip")
+        win.rb_strategy_diff.setChecked(True)
+        self.assertEqual(win._get_current_strategy(), "diff")
+
     def test_database_combo_and_main_window_unification(self):
         """测试来源数据库与目标数据库统一控件：可编辑、支持输入联想与下拉"""
         from src.gui.widgets.database_combo import DatabaseComboBox
@@ -140,8 +154,13 @@ class TestGUIComponents(unittest.TestCase):
 
     @patch("src.gui.main_window.QMessageBox.information")
     @patch("src.gui.main_window.SavePlanDialog")
-    def test_main_window_save_plan_integration(self, mock_dialog_cls, mock_info):
-        """测试主窗口保存方案时与 SavePlanDialog 的集成联动与 current_plan_id 保存"""
+    @patch("src.gui.main_window.QMessageBox.warning")
+    def test_main_window_save_plan_integration(self, mock_warning, mock_dialog_cls, mock_info):
+        """测试主窗口保存方案时与 SavePlanDialog 的集成联动与 current_plan_id 保存
+
+        注：沙箱环境下无数据源，载入方案后确认页因「未勾选对象」会弹出 QMessageBox.warning，
+        必须 patch 掉，否则模态弹窗在无界面环境下会阻塞导致用例挂死。
+        """
         from PySide6.QtWidgets import QDialog
         win = MainWindow()
         win.storage = MagicMock()

@@ -1,3 +1,4 @@
+﻿import logging
 import os
 import sys
 from datetime import datetime
@@ -7,20 +8,55 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QComboBox, QStackedWidget, QFrame, QMessageBox,
     QFileDialog, QRadioButton, QButtonGroup, QCheckBox,
-    QProgressBar, QPlainTextEdit, QGridLayout
+    QProgressBar, QPlainTextEdit, QGridLayout, QSizePolicy
 )
 from PySide6.QtCore import Qt, QThread, Signal, Slot, QUrl
 from PySide6.QtGui import QTextCursor, QDesktopServices, QPixmap
 
 from ..core.config import AppConfig
 from ..core.storage import AppStorage
-from ..db.connection import MSSQLConnection
+from ..db.connection import DatabaseConnection, MSSQLConnection  # MSSQLConnection 为向后兼容别名
+from ..db.dialects import get_dialect
 from ..db.metadata import DatabaseMetadataExtractor
 from ..db.exporter import ExportEngine, ExportTaskConfig, ExportProgressSignal
 from .datasource_dialog import DataSourceDialog
 from .plan_dialog import PlanDialog, SavePlanDialog
-from .widgets import ObjectSelectorTable, DatabaseComboBox
+from .widgets import (
+    ObjectSelectorTable,
+    DatabaseComboBox,
+    SchemaComboBox,
+    datasource_type_label,
+    format_datasource_item,
+)
 from .icons import get_icon, get_pixmap, get_app_icon_path
+from .notify import Notifier
+
+logger = logging.getLogger(__name__)
+
+# ==================== 步骤指示器（可点击导航）四态样式 ====================
+# 使用 QPushButton 选择器形式，避免全局主题的 :hover / :disabled 规则覆盖高亮块。
+STEP_NAV_STYLE_CURRENT = (
+    "QPushButton { font-weight: 700; font-size: 13px; color: #059669;"
+    " background-color: #d1fae5; border: 1px solid #a7f3d0;"
+    " border-radius: 6px; padding: 4px 10px; }"
+    " QPushButton:hover { background-color: #a7f3d0; border-color: #6ee7b7; }"
+    " QPushButton:disabled { font-weight: 700; color: #059669;"
+    " background-color: #d1fae5; border: 1px solid #a7f3d0; }"
+)
+STEP_NAV_STYLE_VISITED = (
+    "QPushButton { font-weight: 500; font-size: 13px; color: #10b981;"
+    " background-color: #f0fdf4; border: 1px solid #bbf7d0;"
+    " border-radius: 6px; padding: 4px 10px; }"
+    " QPushButton:hover { background-color: #dcfce7; border-color: #86efac; }"
+)
+STEP_NAV_STYLE_LOCKED = (
+    "QPushButton { font-weight: 500; font-size: 13px; color: #94a3b8;"
+    " background-color: transparent; border: 1px solid transparent;"
+    " border-radius: 6px; padding: 4px 10px; }"
+    " QPushButton:hover { background-color: transparent; border-color: transparent; }"
+    " QPushButton:disabled { color: #94a3b8; background-color: transparent;"
+    " border: 1px solid transparent; }"
+)
 
 
 class ExportWorkerThread(QThread):
@@ -64,6 +100,9 @@ class ExportWidget(QWidget):
         self.current_plan_id: Optional[int] = None
         self._loaded_ds_key: Optional[tuple] = None
         self._last_exported_file: Optional[str] = None
+        self._current_step_idx: int = 0
+        self._max_reached_step: int = 0  # 已解锁的最远步骤（点击导航门控依据）
+        self._step_nav_locked: bool = False  # 导出执行期间锁定导航
 
         self._init_ui()
         self._refresh_datasources(load_databases=False)
@@ -123,20 +162,26 @@ class ExportWidget(QWidget):
 
         root_layout.addWidget(header_card)
 
-        # ==================== 2. 步骤指示器 ====================
+        # ==================== 2. 步骤指示器（可点击切换） ====================
         step_indicator_card = QFrame()
         step_indicator_card.setObjectName("CardPanel")
         s_layout = QHBoxLayout(step_indicator_card)
         s_layout.setContentsMargins(12, 8, 12, 8)
 
-        self.step_labels = []
+        self.step_buttons = []
+        self.step_labels = self.step_buttons  # 向后兼容别名
         step_names = ["1. 数据源与库", "2. 筛选对象与规则", "3. 导出选项与保存", "4. 执行与监控"]
         for i, name in enumerate(step_names):
-            lbl = QLabel(name)
-            lbl.setAlignment(Qt.AlignCenter)
-            lbl.setStyleSheet("font-weight: 500; color: #64748b; padding: 4px 10px;")
-            self.step_labels.append(lbl)
-            s_layout.addWidget(lbl)
+            btn = QPushButton(name)
+            btn.setFlat(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.setToolTip(f"点击切换到【{name.split('. ', 1)[-1]}】")
+            btn.setStyleSheet(STEP_NAV_STYLE_LOCKED)
+            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            btn.clicked.connect(lambda _checked=False, idx=i: self._on_step_nav_clicked(idx))
+            self.step_buttons.append(btn)
+            s_layout.addWidget(btn, 1)
             if i < len(step_names) - 1:
                 sep = QLabel("›")
                 sep.setStyleSheet("color: #cbd5e1; font-weight: bold; font-size: 16px;")
@@ -180,6 +225,14 @@ class ExportWidget(QWidget):
         self.btn_refresh_src_ds.setToolTip("刷新数据源列表")
         self.btn_refresh_src_ds.clicked.connect(self._refresh_datasources)
         src_ds_layout.addWidget(self.combo_src_ds, 1)
+        self.lbl_src_db_type = QLabel("-")
+        self.lbl_src_db_type.setStyleSheet(
+            "color: #047857; background: #d1fae5; border: 1px solid #a7f3d0;"
+            " border-radius: 8px; padding: 1px 8px; font-size: 12px;"
+        )
+        self.lbl_src_db_type.setToolTip("来源端数据库类型")
+        self.lbl_src_db_type.setMinimumWidth(84)
+        src_ds_layout.addWidget(self.lbl_src_db_type)
         src_ds_layout.addWidget(self.btn_refresh_src_ds)
         grid.addLayout(src_ds_layout, 1, 1)
 
@@ -194,6 +247,30 @@ class ExportWidget(QWidget):
         src_db_layout.addWidget(self.combo_src_db, 1)
         src_db_layout.addWidget(self.btn_refresh_src_db)
         grid.addLayout(src_db_layout, 2, 1)
+
+        grid.addWidget(QLabel("选择模式:"), 3, 0)
+        src_schema_layout = QHBoxLayout()
+        src_schema_layout.setContentsMargins(0, 0, 0, 0)
+        src_schema_layout.setSpacing(6)
+        self.combo_src_schema = SchemaComboBox(placeholder="选择模式（默认 dbo）")
+        self.combo_src_schema.setToolTip(
+            "选择来源数据库的模式（Schema）。历史 SQL Server 数据默认使用 dbo；\n"
+            "导出时仅扫描该模式下的表与视图。"
+        )
+        self.btn_refresh_src_schema = QPushButton()
+        self.btn_refresh_src_schema.setObjectName("IconButton")
+        self.btn_refresh_src_schema.setIcon(get_icon("refresh", "#059669", 14))
+        self.btn_refresh_src_schema.setToolTip("刷新模式列表")
+        self.btn_refresh_src_schema.clicked.connect(self._load_src_schemas)
+        src_schema_layout.addWidget(self.combo_src_schema, 1)
+        src_schema_layout.addWidget(self.btn_refresh_src_schema)
+        grid.addLayout(src_schema_layout, 3, 1)
+
+        # 库变更时联动刷新模式列表（activated 仅在用户真实选择时触发）
+        self.combo_src_db.activated.connect(lambda _=0: self._load_src_schemas())
+
+        # 初始即展示默认模式（历史数据均为 SQL Server，默认 dbo）
+        self.combo_src_schema.set_schemas([], default_text=self._default_schema_for(None))
 
         layout.addWidget(grid_card)
         layout.addStretch()
@@ -494,16 +571,61 @@ class ExportWidget(QWidget):
     # ==================== 逻辑联动与步骤控制 ====================
 
     def _update_step_indicator(self, current_step: int):
-        for i, lbl in enumerate(self.step_labels):
+        self._current_step_idx = current_step
+        for i, btn in enumerate(self.step_buttons):
+            reachable = (i <= self._max_reached_step) and not self._step_nav_locked
             if i == current_step:
-                lbl.setStyleSheet("font-weight: 700; color: #059669; background-color: #d1fae5; border-radius: 4px; padding: 4px 10px;")
-            elif i < current_step:
-                lbl.setStyleSheet("font-weight: 500; color: #10b981; padding: 4px 10px;")
+                style = STEP_NAV_STYLE_CURRENT
+            elif i < current_step or reachable:
+                style = STEP_NAV_STYLE_VISITED
             else:
-                lbl.setStyleSheet("font-weight: 500; color: #94a3b8; padding: 4px 10px;")
+                style = STEP_NAV_STYLE_LOCKED
+            btn.setStyleSheet(style)
+            btn.setEnabled((not self._step_nav_locked) and (i == current_step or reachable))
+            btn.setCursor(Qt.PointingHandCursor if btn.isEnabled() else Qt.ArrowCursor)
+            if self._step_nav_locked:
+                btn.setToolTip("导出任务执行中，暂不可切换步骤")
+            elif i == current_step:
+                btn.setToolTip("当前所处步骤")
+            elif reachable:
+                btn.setToolTip("点击回到该步骤")
+            else:
+                btn.setToolTip("请按顺序完成前面的步骤后解锁")
+
+    def _on_step_nav_clicked(self, target_idx: int):
+        """步骤指示器点击门控入口：按需复跑前置校验链，避免点出空页面。"""
+        if self._step_nav_locked:
+            return
+        if target_idx == self._current_step_idx:
+            return
+        if not (0 <= target_idx < self.stacked_widget.count()):
+            return
+        if target_idx > self._max_reached_step:
+            return
+
+        # 回到步骤 1 无需任何校验
+        if target_idx == 0:
+            self._set_current_step(0)
+            return
+
+        # 步骤 4（执行监控）只回看日志，无需复跑前置校验
+        if target_idx == 3:
+            self._set_current_step(3)
+            return
+
+        if not self._goto_step2():
+            return
+        if target_idx == 1:
+            return
+        if not self._goto_step3():
+            return
+        self._set_current_step(2)
 
     def _set_current_step(self, step_idx: int):
         self.stacked_widget.setCurrentIndex(step_idx)
+        # 记录已解锁的最远步骤（步骤4 执行监控由“开始导出”触发，不参与点击解锁）
+        if step_idx <= 2 and step_idx > self._max_reached_step:
+            self._max_reached_step = step_idx
         self._update_step_indicator(step_idx)
 
     def _refresh_datasources(self, load_databases: bool = False):
@@ -512,18 +634,21 @@ class ExportWidget(QWidget):
         self.combo_src_ds.clear()
 
         for ds in self.all_datasources:
-            self.combo_src_ds.addItem(f"{ds['name']} ({ds['host']}:{ds['port']})", ds["id"])
+            self.combo_src_ds.addItem(format_datasource_item(ds), ds["id"])
 
         if self.all_datasources:
             self.combo_src_ds.setCurrentIndex(0)
 
         self.combo_src_ds.blockSignals(False)
+        self._update_db_type_labels()
 
         if self.all_datasources:
             if load_databases:
                 self._load_src_databases()
         else:
             self.combo_src_db.clear_items()
+            if getattr(self, "combo_src_schema", None) is not None:
+                self.combo_src_schema.set_schemas([], default_text=self._default_schema_for(None))
 
     def _get_selected_ds(self, combo: QComboBox) -> Optional[Dict[str, Any]]:
         ds_id = combo.currentData()
@@ -532,7 +657,17 @@ class ExportWidget(QWidget):
         return next((ds for ds in self.all_datasources if ds["id"] == ds_id), None)
 
     def _on_src_ds_changed(self):
+        self._update_db_type_labels()
         self._load_src_databases()
+
+    def _update_db_type_labels(self):
+        """同步数据源下拉旁展示的数据库类型徽标。"""
+        combo = getattr(self, "combo_src_ds", None)
+        label = getattr(self, "lbl_src_db_type", None)
+        if combo is None or label is None:
+            return
+        type_label = datasource_type_label(self._get_selected_ds(combo))
+        label.setText(type_label or "-")
 
     def _load_src_databases(self):
         ds = self._get_selected_ds(self.combo_src_ds)
@@ -542,7 +677,7 @@ class ExportWidget(QWidget):
 
         prev_text = self.combo_src_db.currentText().strip()
         try:
-            with MSSQLConnection(ds, database="master") as conn:
+            with DatabaseConnection(ds, database=None) as conn:
                 dbs = conn.get_databases()
                 self.combo_src_db.set_databases(dbs)
                 if prev_text and prev_text in dbs:
@@ -551,36 +686,94 @@ class ExportWidget(QWidget):
                     self.combo_src_db.setCurrentText(dbs[0])
         except Exception as e:
             self.combo_src_db.set_databases([])
-            QMessageBox.warning(self, "连接失败", f"无法获取来源服务器数据库列表:\n{e}")
+            # 自动流程（启动/切换数据源触发），不弹模态框，落日志 + 状态栏
+            logger.warning("无法获取来源服务器数据库列表：%s", e)
+            Notifier.warning(
+                self, "连接失败",
+                f"无法获取来源服务器数据库列表:\n{e}",
+                non_blocking=True,
+            )
+            return
+
+        # 数据库列表就绪后联动加载模式
+        self._load_src_schemas()
+
+    # ---------------- 模式（Schema）选择 ----------------
+    @staticmethod
+    def _default_schema_for(db_type: Optional[str]) -> str:
+        """按数据库类型返回默认模式名（SQL Server 历史数据默认 dbo）。"""
+        try:
+            return get_dialect(db_type).default_schema()
+        except Exception:
+            return "dbo"
+
+    def _load_src_schemas(self):
+        """加载来源库的模式列表，默认选中 dbo（若存在）。"""
+        combo = getattr(self, "combo_src_schema", None)
+        if combo is None:
+            return
+        ds = self._get_selected_ds(self.combo_src_ds)
+        db = self.combo_src_db.currentText().strip()
+        default = self._default_schema_for((ds or {}).get("db_type"))
+        if not ds or not db:
+            combo.set_schemas([], default_text=default)
+            return
+        try:
+            with DatabaseConnection(ds, database=db) as conn:
+                schemas = conn.get_schemas()
+            if default and default not in schemas:
+                schemas = [default] + list(schemas)
+            combo.set_schemas(schemas, default_text=default)
+        except Exception as e:
+            combo.set_schemas([], default_text=default)
+            logger.warning("无法获取来源端模式列表：%s", e)
+            Notifier.warning(
+                self, "连接失败",
+                f"无法获取来源端模式列表:\n{e}",
+                non_blocking=True,
+            )
+
+    def _current_source_schema(self) -> str:
+        """当前选中的来源模式，空值回落方言默认（SQL Server 为 dbo）。"""
+        combo = getattr(self, "combo_src_schema", None)
+        schema = combo.current_schema() if combo is not None else ""
+        if schema:
+            return schema
+        ds = self._get_selected_ds(self.combo_src_ds)
+        return self._default_schema_for((ds or {}).get("db_type"))
 
     def _fetch_source_view_raw_ddl(self, schema: str, name: str) -> str:
         src_ds = self._get_selected_ds(self.combo_src_ds)
         src_db = self.combo_src_db.currentText().strip()
         if not src_ds or not src_db:
             return ""
-        with MSSQLConnection(src_ds, database=src_db) as conn:
+        with DatabaseConnection(src_ds, database=src_db) as conn:
             extractor = DatabaseMetadataExtractor(conn)
             view = extractor.extract_view(schema, name)
             return view.definition or ""
 
-    def _goto_step2(self):
+    def _goto_step2(self) -> bool:
         src_ds = self._get_selected_ds(self.combo_src_ds)
         src_db = self.combo_src_db.currentText().strip()
 
         if not src_ds:
-            QMessageBox.warning(self, "提示", "请先选择来源数据源！")
-            return
+            Notifier.warning(self, "提示", "请先选择来源数据源！")
+            return False
         if not src_db:
-            QMessageBox.warning(self, "提示", "请指定来源数据库名称！")
-            return
+            Notifier.warning(self, "提示", "请指定来源数据库名称！")
+            return False
 
-        current_key = (src_ds["id"], src_db)
+        current_key = (src_ds["id"], src_db, self._current_source_schema())
         if self._loaded_ds_key != current_key or not self.loaded_objects:
             self._load_source_objects(preserve_custom_sql=False)
+            # 加载失败（对象为空）时不再推进，避免进入空页面
+            if not self.loaded_objects:
+                return False
         else:
             self.object_selector.set_source_view_fetcher(self._fetch_source_view_raw_ddl)
 
         self._set_current_step(1)
+        return True
 
     def _on_rescan_step2_objects(self):
         self._load_source_objects(preserve_custom_sql=True)
@@ -588,36 +781,46 @@ class ExportWidget(QWidget):
     def _load_source_objects(self, preserve_custom_sql: bool = False):
         src_ds = self._get_selected_ds(self.combo_src_ds)
         src_db = self.combo_src_db.currentText().strip()
+        src_schema = self._current_source_schema()
 
         prev_config = None
         if preserve_custom_sql:
             prev_config = self.object_selector.get_selected_objects()
 
         try:
-            with MSSQLConnection(src_ds, database=src_db) as conn:
+            with DatabaseConnection(src_ds, database=src_db) as conn:
                 extractor = DatabaseMetadataExtractor(conn)
-                self.loaded_objects = extractor.list_objects()
+                self.loaded_objects = extractor.list_objects(schema=src_schema)
 
             self.object_selector.set_source_view_fetcher(self._fetch_source_view_raw_ddl)
             self.object_selector.load_objects(self.loaded_objects, preserve_config=prev_config)
-            self._loaded_ds_key = (src_ds["id"], src_db)
+            self._loaded_ds_key = (src_ds["id"], src_db, src_schema)
 
             if preserve_custom_sql:
-                QMessageBox.information(
+                Notifier.information(
                     self, "刷新成功",
                     f"已重新扫描源库 [{src_db}]，发现 {len(self.loaded_objects)} 个对象，原有自定义设置已平滑保留！"
                 )
         except Exception as e:
-            QMessageBox.critical(self, "扫描失败", f"无法读取源数据库对象列表:\n{e}")
+            logger.error("无法读取源数据库对象列表：%s", e)
+            Notifier.critical(self, "扫描失败", f"无法读取源数据库对象列表:\n{e}")
 
-    def _goto_step3(self):
+    def _goto_step3(self) -> bool:
         selected = self.object_selector.get_selected_objects()
         if not selected:
-            QMessageBox.warning(self, "提示", "请至少勾选一个要导出的表或视图！")
-            return
+            Notifier.warning(self, "提示", "请至少勾选一个要导出的表或视图！")
+            return False
 
         src_ds = self._get_selected_ds(self.combo_src_ds)
         src_db = self.combo_src_db.currentText().strip()
+
+        # 未选择数据源时提前拦截，避免后续取 src_ds['name'] 抛 TypeError
+        if not src_ds:
+            Notifier.warning(
+                self, "提示",
+                "请先在第 1 步选择来源数据源！如果尚未配置，请点击右上角【数据源配置】。"
+            )
+            return False
 
         tables = [o for o in selected if o.get("type", "TABLE") == "TABLE"]
         views = [o for o in selected if o.get("type") == "VIEW"]
@@ -635,7 +838,8 @@ class ExportWidget(QWidget):
 
         # 更新总览描述
         lines = [
-            f"<b>来源端：</b> <code>{src_ds['name']}</code> (库: <code>{src_db}</code>)",
+            f"<b>来源端：</b> <code>{src_ds['name']}</code> "
+            f"[{datasource_type_label(src_ds)}] (库: <code>{src_db}</code>)",
             f"<b>待导出对象总计：</b> <b>{len(selected)}</b> 项",
             f"  • 表: 共 <b>{len(tables)}</b> 张 (仅结构: <b>{len(tables_schema_only)}</b> 张, 结构+数据: <b>{len(tables_with_data)}</b> 张)",
             f"  • 视图: 共 <b>{len(views)}</b> 个 (含自定义调整: <b>{len(custom_sql_views)}</b> 个)"
@@ -655,6 +859,7 @@ class ExportWidget(QWidget):
 
         self.txt_preview_objects.setPlainText("\n".join(preview_text))
         self._set_current_step(2)
+        return True
 
     def _on_chk_drop_toggled(self, checked: bool):
         if checked and self.chk_skip.isChecked():
@@ -720,6 +925,7 @@ class ExportWidget(QWidget):
             "name": target_name,
             "source_ds_id": src_ds["id"] if src_ds else None,
             "source_db": src_db,
+            "source_schema": self._current_source_schema(),
             "export_mode": mode,
             "objects_config": {
                 "objects": selected_objects,
@@ -735,9 +941,9 @@ class ExportWidget(QWidget):
         try:
             saved_id = self.storage.save_export_plan(plan_data)
             self.current_plan_id = saved_id
-            QMessageBox.information(self, "保存成功", f"导出方案【{target_name}】已成功保存！")
+            Notifier.information(self, "保存成功", f"导出方案【{target_name}】已成功保存！")
         except Exception as e:
-            QMessageBox.critical(self, "保存失败", f"保存导出方案出错: {e}")
+            Notifier.critical(self, "保存失败", f"保存导出方案出错: {e}")
 
     def _open_plan_dialog(self):
         dlg = PlanDialog(parent=self, plan_type="export")
@@ -755,6 +961,14 @@ class ExportWidget(QWidget):
 
         if plan.get("source_db"):
             self.combo_src_db.setCurrentText(plan["source_db"])
+
+        # 方案中若记录了模式，先刷新模式列表再还原选择
+        self._load_src_schemas()
+        if plan.get("source_schema"):
+            self.combo_src_schema.set_schemas(
+                [self.combo_src_schema.itemText(i) for i in range(self.combo_src_schema.count())],
+                default_text=plan["source_schema"],
+            )
 
         self._load_source_objects(preserve_custom_sql=False)
 
@@ -784,7 +998,7 @@ class ExportWidget(QWidget):
             self.rb_mode_single.setChecked(True)
 
         self._goto_step3()
-        QMessageBox.information(self, "方案已载入", f"已成功载入导出方案 [{plan.get('name')}]，已为您定位到确认页！")
+        Notifier.information(self, "方案已载入", f"已成功载入导出方案 [{plan.get('name')}]，已为您定位到确认页！")
 
     def _open_datasource_dialog(self):
         dlg = DataSourceDialog(self)
@@ -795,7 +1009,7 @@ class ExportWidget(QWidget):
     def _start_export(self):
         output_path = self.edit_output_path.toPlainText().strip()
         if not output_path:
-            QMessageBox.warning(self, "提示", "请指定导出保存路径！")
+            Notifier.warning(self, "提示", "请指定导出保存路径！")
             return
 
         src_ds = self._get_selected_ds(self.combo_src_ds)
@@ -816,6 +1030,8 @@ class ExportWidget(QWidget):
             include_indexes=self.chk_indexes.isChecked()
         )
 
+        self._step_nav_locked = True
+        self._max_reached_step = max(self._max_reached_step, 3)  # 执行过任务后步骤4 可回看
         self._set_current_step(3)
         self.progress_bar.setValue(0)
         self.lbl_exec_icon.setPixmap(get_pixmap("archive", "#059669", 18))
@@ -861,6 +1077,8 @@ class ExportWidget(QWidget):
 
     @Slot(bool, dict)
     def _on_worker_finished(self, success: bool, summary: dict):
+        self._step_nav_locked = False
+        self._update_step_indicator(self._current_step_idx)
         self.progress_bar.setValue(100)
         self.btn_cancel_export.setEnabled(False)
         self.btn_back_to_step3.setEnabled(True)
@@ -878,7 +1096,7 @@ class ExportWidget(QWidget):
             size_mb = summary.get("file_size_bytes", 0) / (1024 * 1024)
             size_str = f"{size_mb:.2f} MB" if size_mb >= 0.1 else f"{summary.get('file_size_bytes', 0) / 1024:.1f} KB"
 
-            QMessageBox.information(
+            Notifier.information(
                 self, "导出完成",
                 f"恭喜！所有选定对象已成功导出完成。\n\n"
                 f"表: {summary.get('tables_processed', 0)} 张\n"
@@ -892,7 +1110,7 @@ class ExportWidget(QWidget):
             self.lbl_exec_icon.setPixmap(get_pixmap("alert_triangle", "#dc2626", 18))
             self.lbl_exec_status.setText(f"导出完成，部分对象存在异常 (失败 {summary.get('failed_count', 0)} 项)")
             self.lbl_exec_status.setStyleSheet("font-size: 14px; font-weight: bold; color: #dc2626;")
-            QMessageBox.warning(
+            Notifier.warning(
                 self, "导出告警",
                 f"导出已结束，但有 {summary.get('failed_count', 0)} 个对象失败。\n"
                 f"详情请检查下方控制台日志。"
@@ -903,13 +1121,13 @@ class ExportWidget(QWidget):
             folder = os.path.dirname(os.path.abspath(self._last_exported_file))
             QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
         else:
-            QMessageBox.warning(self, "提示", "未找到有效的导出文件或所在目录！")
+            Notifier.warning(self, "提示", "未找到有效的导出文件或所在目录！")
 
     def _copy_log(self):
         text = self.log_console.toPlainText()
         from PySide6.QtGui import QGuiApplication
         QGuiApplication.clipboard().setText(text)
-        QMessageBox.information(self, "提示", "日志已复制到剪贴板！")
+        Notifier.information(self, "提示", "日志已复制到剪贴板！")
 
     def _export_log(self):
         text = self.log_console.toPlainText()
@@ -921,9 +1139,9 @@ class ExportWidget(QWidget):
             try:
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(text)
-                QMessageBox.information(self, "成功", f"日志已成功导出至:\n{path}")
+                Notifier.information(self, "成功", f"日志已成功导出至:\n{path}")
             except Exception as e:
-                QMessageBox.critical(self, "失败", f"导出日志失败: {e}")
+                Notifier.critical(self, "失败", f"导出日志失败: {e}")
 
     def _clear_log(self):
         self.log_console.clear()

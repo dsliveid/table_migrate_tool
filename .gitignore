@@ -23,3 +23,6 @@ ENV/
 data/app.db
 data/.secret.key
 data/logs/*
+
+# harness
+.harness

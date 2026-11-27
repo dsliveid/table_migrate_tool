@@ -201,7 +201,8 @@ class TestCustomSQLFlow(unittest.TestCase):
                 {"schema": "dbo", "name": "v_test", "type": "VIEW", "row_count": 0}
             ])
             win.object_selector.objects_data[1]["custom_sql"] = "MY_CUSTOM_SQL"
-            win._loaded_ds_key = (1, "test_db")
+            # 缓存键为 (数据源ID, 库名, 模式名)，SQL Server 默认模式 dbo
+            win._loaded_ds_key = (1, "test_db", "dbo")
 
             # 模拟从第1步点击进入第2步
             with patch.object(win, "_load_source_objects") as mock_load:

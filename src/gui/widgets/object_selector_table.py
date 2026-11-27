@@ -7,7 +7,9 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal
 
 from ..view_sql_dialog import ViewSqlDialog, BatchReplaceViewSqlDialog
+from ..type_mapping_dialog import TypeMappingDialog
 from ..icons import get_icon
+from ..notify import Notifier
 
 
 class NoWheelComboBox(QComboBox):
@@ -27,11 +29,24 @@ class ObjectSelectorTable(QWidget):
         self.raw_objects: List[Dict[str, Any]] = []
         self.objects_data: List[Dict[str, Any]] = []
         self.source_view_fetcher: Optional[Callable[[str, str], str]] = None
+        # 表结构对照所需：源/目标数据库类型 与 按需拉取列元数据的回调
+        self.source_db_type: str = "sqlserver"
+        self.target_db_type: str = "sqlserver"
+        self.column_fetcher: Optional[Callable[[str, str], Any]] = None
         self._init_ui()
 
     def set_source_view_fetcher(self, fetcher: Optional[Callable[[str, str], str]]):
         """设置从来源数据库按需拉取视图原始 DDL 的回调函数"""
         self.source_view_fetcher = fetcher
+
+    def set_db_types(self, source_db_type: str, target_db_type: str):
+        """设置源端与目标端数据库类型，用于表结构对照的类型映射。"""
+        self.source_db_type = source_db_type or "sqlserver"
+        self.target_db_type = target_db_type or "sqlserver"
+
+    def set_column_fetcher(self, fetcher: Optional[Callable[[str, str], Any]]):
+        """设置按需拉取指定表列元数据的回调（返回 ColumnMetadata 列表）。"""
+        self.column_fetcher = fetcher
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
@@ -144,17 +159,20 @@ class ObjectSelectorTable(QWidget):
                 is_checked = prev_cfg.get("is_checked", True)
                 custom_sql = prev_cfg.get("custom_sql")
                 migrate_data = bool(prev_cfg.get("migrate_data", False))
+                column_mappings = prev_cfg.get("column_mappings") or {}
             else:
                 is_checked = True
                 custom_sql = obj.get("custom_sql")
                 migrate_data = False
+                column_mappings = {}
 
             data_item = {
                 "schema": schema,
                 "name": name,
                 "type": obj_type,
                 "row_count": row_count,
-                "custom_sql": custom_sql
+                "custom_sql": custom_sql,
+                "column_mappings": dict(column_mappings),
             }
             self.objects_data.append(data_item)
 
@@ -205,13 +223,86 @@ class ObjectSelectorTable(QWidget):
             if obj_type == "VIEW":
                 self._update_view_sql_button(row, data_item)
             else:
-                dash_item = QTableWidgetItem("-")
-                dash_item.setTextAlignment(Qt.AlignCenter)
-                dash_item.setForeground(Qt.gray)
-                self.table.setItem(row, 5, dash_item)
+                self._update_table_mapping_button(row, data_item)
 
         self.table.blockSignals(False)
         self._update_stats()
+
+    def _update_table_mapping_button(self, row: int, obj: Dict[str, Any]):
+        """为表对象渲染【表结构对照】按钮（展示已调整字段数）"""
+        mappings = obj.get("column_mappings") or {}
+        btn = QPushButton()
+        if mappings:
+            btn.setText(f"表结构对照 ({len(mappings)})")
+            btn.setIcon(get_icon("sparkles", "#15803d", 13))
+            btn.setStyleSheet(
+                "color: #15803d; font-weight: bold; background-color: #dcfce7; "
+                "border: 1px solid #86efac; border-radius: 4px; padding: 3px 8px;"
+            )
+            btn.setToolTip(
+                "已手动调整部分字段的目标类型。点击可继续查看或修改结构对照。"
+            )
+        else:
+            btn.setText("表结构对照")
+            btn.setIcon(get_icon("table", "#4338ca", 13))
+            btn.setStyleSheet(
+                "color: #4338ca; background-color: #e0e7ff; "
+                "border: 1px solid #c7d2fe; border-radius: 4px; padding: 3px 8px;"
+            )
+            btn.setToolTip(
+                "查看并调整此表在各数据库类型下的字段类型对照（自动对照，可手动修改）"
+            )
+
+        btn.clicked.connect(lambda _, r=row: self._open_type_mapping_dialog(r))
+        self.table.setCellWidget(row, 5, btn)
+
+    def _open_type_mapping_dialog(self, row: int):
+        """打开表结构对照对话框，处理跨库字段类型不一致问题。"""
+        if row >= len(self.objects_data):
+            return
+        obj = self.objects_data[row]
+        schema = obj.get("schema", "")
+        name = obj.get("name", "")
+        full_label = f"{schema}.{name}" if schema else name
+
+        # 按需拉取列元数据
+        columns = obj.get("columns")
+        if not columns:
+            if self.column_fetcher is None:
+                Notifier.information(
+                    self, "提示",
+                    "当前尚未连接来源数据库，无法读取字段信息。\n"
+                    "请先在第 1 步选择来源数据库并加载对象列表。"
+                )
+                return
+            try:
+                columns = self.column_fetcher(schema, name)
+            except Exception as e:
+                Notifier.critical(
+                    self, "读取字段失败",
+                    f"无法读取表 {full_label} 的字段信息：\n{e}"
+                )
+                return
+            if not columns:
+                Notifier.information(
+                    self, "提示", f"表 {full_label} 未读取到任何字段信息。"
+                )
+                return
+            obj["columns"] = columns
+
+        dlg = TypeMappingDialog(
+            self,
+            table_name=full_label,
+            columns=columns,
+            source_db_type=self.source_db_type,
+            target_db_type=self.target_db_type,
+            existing_overrides=obj.get("column_mappings") or {},
+        )
+        if dlg.exec():
+            obj["column_mappings"] = dlg.get_column_overrides()
+            self._update_table_mapping_button(row, obj)
+            self._update_stats()
+            self.selection_changed.emit()
 
     def _on_item_changed(self, item: QTableWidgetItem):
         if item.column() == 0:
@@ -324,7 +415,7 @@ class ObjectSelectorTable(QWidget):
                 views_to_process.append(view_wrapper)
 
         if not views_to_process:
-            QMessageBox.information(self, "提示", "当前对象列表中没有视图可供调整！")
+            Notifier.information(self, "提示", "当前对象列表中没有视图可供调整！")
             return
 
         dlg = BatchReplaceViewSqlDialog(
@@ -368,10 +459,21 @@ class ObjectSelectorTable(QWidget):
 
         selected_total = selected_tables + selected_views
         custom_hint = f" (含自定义SQL: {selected_views_custom} 个)" if selected_views_custom > 0 else ""
+        # 统计已做字段类型对照的表
+        mapped_tables = 0
+        for r in range(total):
+            if r >= len(self.objects_data):
+                continue
+            item = self.table.item(r, 0)
+            if item and item.checkState() == Qt.Checked:
+                obj = self.objects_data[r]
+                if obj.get("type") == "TABLE" and (obj.get("column_mappings") or {}):
+                    mapped_tables += 1
+        map_hint = f" ｜ 已调整类型对照: {mapped_tables} 张" if mapped_tables else ""
         self.lbl_stats.setText(
             f"已选择: {selected_total} / {total} 项 ｜ "
             f"表: {selected_tables} 张 (其中含数据: {selected_tables_with_data} 张) ｜ "
-            f"视图: {selected_views} 个 (强制仅结构){custom_hint}"
+            f"视图: {selected_views} 个 (强制仅结构){custom_hint}{map_hint}"
         )
 
     def get_selected_objects(self) -> List[Dict[str, Any]]:
@@ -401,7 +503,8 @@ class ObjectSelectorTable(QWidget):
                     "name": name,
                     "type": obj_type,
                     "migrate_data": migrate_data,
-                    "custom_sql": obj.get("custom_sql")
+                    "custom_sql": obj.get("custom_sql"),
+                    "column_mappings": obj.get("column_mappings") or {},
                 })
         return selected
 
@@ -423,16 +526,22 @@ class ObjectSelectorTable(QWidget):
                 chk_item.setCheckState(Qt.Checked)
                 cfg = config_map[key]
                 obj["custom_sql"] = cfg.get("custom_sql")
+                obj["column_mappings"] = dict(cfg.get("column_mappings") or {})
                 combo = self.table.cellWidget(r, 4)
                 if isinstance(combo, QComboBox) and combo.isEnabled():
                     combo.setCurrentIndex(1 if cfg.get("migrate_data") else 0)
                 if obj.get("type") == "VIEW":
                     self._update_view_sql_button(r, obj)
+                else:
+                    self._update_table_mapping_button(r, obj)
             else:
                 chk_item.setCheckState(Qt.Unchecked)
                 if obj.get("type") == "VIEW":
                     obj["custom_sql"] = None
                     self._update_view_sql_button(r, obj)
+                else:
+                    obj["column_mappings"] = {}
+                    self._update_table_mapping_button(r, obj)
         self.table.blockSignals(False)
         self._update_stats()
 
@@ -461,7 +570,8 @@ class ObjectSelectorTable(QWidget):
                 "type": obj_type,
                 "is_checked": is_checked,
                 "migrate_data": migrate_data,
-                "custom_sql": obj.get("custom_sql")
+                "custom_sql": obj.get("custom_sql"),
+                "column_mappings": obj.get("column_mappings") or {},
             })
         return configs
 

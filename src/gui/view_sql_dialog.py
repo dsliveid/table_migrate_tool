@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont
 from .icons import get_icon
+from .notify import Notifier
 
 
 class ViewSqlDialog(QDialog):
@@ -128,12 +129,12 @@ class ViewSqlDialog(QDialog):
             try:
                 self.raw_sql = self.fetch_raw_callback(self.schema, self.name)
             except Exception as e:
-                QMessageBox.warning(self, "获取失败", f"从源库重新获取视图定义失败: {e}")
+                Notifier.warning(self, "获取失败", f"从源库重新获取视图定义失败: {e}")
                 return
 
         if self.raw_sql:
             self.editor.setPlainText(self.raw_sql.strip())
-            QMessageBox.information(self, "已重置", "已将编辑框内容重置为源库原始定义！")
+            Notifier.information(self, "已重置", "已将编辑框内容重置为源库原始定义！")
 
     def _on_clear_custom(self):
         self.final_custom_sql = None
@@ -142,7 +143,7 @@ class ViewSqlDialog(QDialog):
     def _on_save(self):
         edited_sql = self.editor.toPlainText().strip()
         if not edited_sql:
-            QMessageBox.warning(self, "提示", "视图 SQL 语句不能为空！若不需要自定义，请点击【清除自定义】。")
+            Notifier.warning(self, "提示", "视图 SQL 语句不能为空！若不需要自定义，请点击【清除自定义】。")
             return
 
         # 若编辑内容与原始源库定义完全一致（忽略换行符差异），视为未自定义
@@ -273,7 +274,7 @@ class BatchReplaceViewSqlDialog(QDialog):
         replace_str = self.edit_replace.text()
 
         if not find_str:
-            QMessageBox.warning(self, "提示", "请输入要查找的内容！")
+            Notifier.warning(self, "提示", "请输入要查找的内容！")
             return
 
         only_selected = self.rb_selected.isChecked()
@@ -287,7 +288,7 @@ class BatchReplaceViewSqlDialog(QDialog):
             target_views.append(v)
 
         if not target_views:
-            QMessageBox.information(self, "提示", "未找到符合范围的视图！")
+            Notifier.information(self, "提示", "未找到符合范围的视图！")
             return
 
         self.txt_log.clear()
@@ -333,9 +334,9 @@ class BatchReplaceViewSqlDialog(QDialog):
         self.txt_log.appendPlainText(summary_msg)
 
         if total_views_matched > 0:
-            QMessageBox.information(self, "替换成功", f"已成功在 {total_views_matched} 个视图中替换了 {total_occurrences} 处文本！")
+            Notifier.information(self, "替换成功", f"已成功在 {total_views_matched} 个视图中替换了 {total_occurrences} 处文本！")
         else:
-            QMessageBox.information(self, "无匹配项", f"在所选视图定义中未找到匹配的 '{find_str}'。")
+            Notifier.information(self, "无匹配项", f"在所选视图定义中未找到匹配的 '{find_str}'。")
 
     def closeEvent(self, event):
         if self.replaced_count > 0:

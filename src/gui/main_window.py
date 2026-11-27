@@ -1,3 +1,4 @@
+﻿import logging
 import os
 import sys
 from datetime import datetime
@@ -8,23 +9,58 @@ from PySide6.QtWidgets import (
     QPushButton, QComboBox, QStackedWidget, QFrame, QMessageBox,
     QFileDialog, QRadioButton, QButtonGroup, QCheckBox,
     QProgressBar, QPlainTextEdit, QInputDialog, QGridLayout,
-    QScrollArea, QDialog
+    QScrollArea, QDialog, QSizePolicy
 )
 from PySide6.QtCore import Qt, QThread, Signal, Slot
 from PySide6.QtGui import QTextCursor, QColor, QPixmap
 
 from ..core.config import AppConfig
 from ..core.storage import AppStorage
-from ..db.connection import MSSQLConnection
+from ..db.connection import DatabaseConnection, MSSQLConnection  # MSSQLConnection 为向后兼容别名
+from ..db.dialects import get_dialect
 from ..db.metadata import DatabaseMetadataExtractor
 from ..db.migrator import MigrationEngine, MigrationTaskConfig, MigrationProgressSignal
 from .theme import MODERN_STYLE
 from .datasource_dialog import DataSourceDialog
 from .plan_dialog import PlanDialog, SavePlanDialog
-from .widgets import ObjectSelectorTable, DatabaseComboBox
+from .widgets import (
+    ObjectSelectorTable,
+    DatabaseComboBox,
+    SchemaComboBox,
+    datasource_type_label,
+    format_datasource_item,
+)
 from .icons import get_icon, get_pixmap, get_app_icon, get_app_icon_path
+from .notify import Notifier
 from .toolbox_widget import ToolboxWidget
 from .export_widget import ExportWidget
+
+logger = logging.getLogger(__name__)
+
+# ==================== 步骤指示器（可点击导航）四态样式 ====================
+# 使用 QPushButton 选择器形式，避免全局主题的 :hover / :disabled 规则覆盖高亮块。
+STEP_NAV_STYLE_CURRENT = (
+    "QPushButton { font-weight: 700; font-size: 13px; color: #1d4ed8;"
+    " background-color: #eff6ff; border: 1px solid #bfdbfe;"
+    " border-radius: 6px; padding: 4px 10px; }"
+    " QPushButton:hover { background-color: #dbeafe; border-color: #93c5fd; }"
+    " QPushButton:disabled { font-weight: 700; color: #1d4ed8;"
+    " background-color: #eff6ff; border: 1px solid #bfdbfe; }"
+)
+STEP_NAV_STYLE_VISITED = (
+    "QPushButton { font-weight: 600; font-size: 13px; color: #15803d;"
+    " background-color: #f0fdf4; border: 1px solid #bbf7d0;"
+    " border-radius: 6px; padding: 4px 10px; }"
+    " QPushButton:hover { background-color: #dcfce7; border-color: #86efac; }"
+)
+STEP_NAV_STYLE_LOCKED = (
+    "QPushButton { font-weight: normal; font-size: 13px; color: #94a3b8;"
+    " background-color: transparent; border: 1px solid transparent;"
+    " border-radius: 6px; padding: 4px 10px; }"
+    " QPushButton:hover { background-color: transparent; border-color: transparent; }"
+    " QPushButton:disabled { color: #94a3b8; background-color: transparent;"
+    " border: 1px solid transparent; }"
+)
 
 
 
@@ -75,10 +111,25 @@ class MainWindow(QMainWindow):
         self.all_datasources: List[Dict[str, Any]] = []
         self.loaded_objects: List[Dict[str, Any]] = []
         self.current_plan_id: Optional[int] = None
-        self._loaded_ds_key: Optional[tuple] = None  # (src_ds_id, src_db)
+        self._loaded_ds_key: Optional[tuple] = None  # (src_ds_id, src_db, src_schema)
+        self._current_step_idx: int = 0
+        self._max_reached_step: int = 0  # 已解锁的最远步骤（点击导航门控依据）
+        self._step_nav_locked: bool = False  # 迁移执行期间锁定导航
 
         self._init_ui()
+        self._init_notifier()
         self._refresh_datasources()
+
+    def _init_notifier(self):
+        """把非阻塞提示（后台自动流程的错误）统一落到状态栏，避免反复模态弹窗。"""
+        Notifier.set_status_sink(self._notify_status)
+
+    def _notify_status(self, message: str):
+        """状态栏提示出口（Notifier 非阻塞模式的落地实现）。"""
+        try:
+            self.statusBar().showMessage(message, 8000)
+        except Exception:
+            logger.debug("状态栏提示失败", exc_info=True)
 
     def _init_ui(self):
         central_widget = QWidget()
@@ -156,20 +207,26 @@ class MainWindow(QMainWindow):
 
         root_layout.addWidget(header_card)
 
-        # ==================== 2. 步骤指示器 ====================
+        # ==================== 2. 步骤指示器（可点击切换） ====================
         step_indicator_card = QFrame()
         step_indicator_card.setObjectName("CardPanel")
         s_layout = QHBoxLayout(step_indicator_card)
         s_layout.setContentsMargins(12, 8, 12, 8)
 
-        self.step_labels = []
+        self.step_buttons = []
+        self.step_labels = self.step_buttons  # 向后兼容别名
         step_names = ["1. 数据源与库", "2. 筛选对象与规则", "3. 冲突与更新策略", "4. 确认与保存", "5. 执行与监控"]
         for i, name in enumerate(step_names):
-            lbl = QLabel(name)
-            lbl.setAlignment(Qt.AlignCenter)
-            lbl.setStyleSheet("font-weight: 500; color: #64748b; padding: 4px 10px;")
-            self.step_labels.append(lbl)
-            s_layout.addWidget(lbl)
+            btn = QPushButton(name)
+            btn.setFlat(True)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.setToolTip(f"点击切换到【{name.split('. ', 1)[-1]}】")
+            btn.setStyleSheet(STEP_NAV_STYLE_LOCKED)
+            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            btn.clicked.connect(lambda _checked=False, idx=i: self._on_step_nav_clicked(idx))
+            self.step_buttons.append(btn)
+            s_layout.addWidget(btn, 1)
             if i < len(step_names) - 1:
                 sep = QLabel("›")
                 sep.setStyleSheet("color: #cbd5e1; font-weight: bold; font-size: 16px;")
@@ -202,33 +259,50 @@ class MainWindow(QMainWindow):
     def _create_step1_widget(self):
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setSpacing(16)
+        layout.setSpacing(10)
+        layout.setContentsMargins(10, 6, 10, 6)
 
         grid_card = QFrame()
         grid_card.setObjectName("CardPanel")
         grid = QGridLayout(grid_card)
-        grid.setSpacing(14)
+        grid.setSpacing(8)
+        grid.setContentsMargins(12, 8, 12, 8)
+        # 压缩标题行与表单行的垂直间距，消除标题区过高留白
+        grid.setVerticalSpacing(6)
 
-        # 来源端
-        lbl_src_title = QLabel("来源端配置 (Source Database)")
-        lbl_src_title.setStyleSheet("font-weight: 700; color: #1e40af; font-size: 14px;")
-        grid.addWidget(lbl_src_title, 0, 0, 1, 2)
+        # 来源端（标题与首行数据源合并为紧凑单行，避免独立标题行抬高整体高度）
+        lbl_src_title = QLabel("来源端")
+        lbl_src_title.setStyleSheet("font-weight: 700; color: #1e40af; font-size: 13px;")
+        lbl_src_title.setFixedHeight(18)
+        grid.addWidget(lbl_src_title, 0, 0)
 
-        grid.addWidget(QLabel("来源数据源:"), 1, 0)
         src_ds_layout = QHBoxLayout()
+        src_ds_layout.setContentsMargins(0, 0, 0, 0)
+        src_ds_layout.setSpacing(6)
+        src_ds_layout.addWidget(QLabel("数据源:"))
         self.combo_src_ds = QComboBox()
         self.combo_src_ds.currentIndexChanged.connect(self._on_src_ds_changed)
+        src_ds_layout.addWidget(self.combo_src_ds, 1)
+        self.lbl_src_db_type = QLabel("-")
+        self.lbl_src_db_type.setStyleSheet(
+            "color: #1e40af; background: #dbeafe; border: 1px solid #bfdbfe;"
+            " border-radius: 8px; padding: 1px 8px; font-size: 12px;"
+        )
+        self.lbl_src_db_type.setToolTip("来源端数据库类型")
+        self.lbl_src_db_type.setMinimumWidth(84)
+        src_ds_layout.addWidget(self.lbl_src_db_type)
         self.btn_refresh_src_ds = QPushButton()
         self.btn_refresh_src_ds.setObjectName("IconButton")
         self.btn_refresh_src_ds.setIcon(get_icon("refresh", "#2563eb", 14))
         self.btn_refresh_src_ds.setToolTip("刷新数据源列表")
         self.btn_refresh_src_ds.clicked.connect(self._refresh_datasources)
-        src_ds_layout.addWidget(self.combo_src_ds, 1)
         src_ds_layout.addWidget(self.btn_refresh_src_ds)
-        grid.addLayout(src_ds_layout, 1, 1)
+        grid.addLayout(src_ds_layout, 0, 1)
 
-        grid.addWidget(QLabel("来源数据库:"), 2, 0)
+        grid.addWidget(QLabel("来源数据库:"), 1, 0)
         src_db_layout = QHBoxLayout()
+        src_db_layout.setContentsMargins(0, 0, 0, 0)
+        src_db_layout.setSpacing(6)
         self.combo_src_db = DatabaseComboBox(placeholder="选择已有数据库或输入库名搜索")
         self.btn_refresh_src_db = QPushButton()
         self.btn_refresh_src_db.setObjectName("IconButton")
@@ -237,35 +311,66 @@ class MainWindow(QMainWindow):
         self.btn_refresh_src_db.clicked.connect(self._load_src_databases)
         src_db_layout.addWidget(self.combo_src_db, 1)
         src_db_layout.addWidget(self.btn_refresh_src_db)
-        grid.addLayout(src_db_layout, 2, 1)
+        grid.addLayout(src_db_layout, 1, 1)
 
-        # 分割
+        grid.addWidget(QLabel("来源模式:"), 2, 0)
+        src_schema_layout = QHBoxLayout()
+        src_schema_layout.setContentsMargins(0, 0, 0, 0)
+        src_schema_layout.setSpacing(6)
+        self.combo_src_schema = SchemaComboBox(placeholder="选择模式（默认 dbo）")
+        self.combo_src_schema.setToolTip(
+            "选择来源数据库的模式（Schema）。历史 SQL Server 数据默认使用 dbo。"
+        )
+        self.btn_refresh_src_schema = QPushButton()
+        self.btn_refresh_src_schema.setObjectName("IconButton")
+        self.btn_refresh_src_schema.setIcon(get_icon("refresh", "#2563eb", 14))
+        self.btn_refresh_src_schema.setToolTip("刷新模式列表")
+        self.btn_refresh_src_schema.clicked.connect(self._load_src_schemas)
+        src_schema_layout.addWidget(self.combo_src_schema, 1)
+        src_schema_layout.addWidget(self.btn_refresh_src_schema)
+        grid.addLayout(src_schema_layout, 2, 1)
+
+        # 分割（压缩上下留白）
         line = QFrame()
         line.setFrameShape(QFrame.HLine)
         line.setFrameShadow(QFrame.Sunken)
-        line.setStyleSheet("color: #e2e8f0; margin: 6px 0;")
+        line.setFixedHeight(6)
+        line.setStyleSheet("color: #e2e8f0; margin: 0px;")
         grid.addWidget(line, 3, 0, 1, 2)
 
-        # 目标端
-        lbl_tgt_title = QLabel("目标端配置 (Target Database)")
-        lbl_tgt_title.setStyleSheet("font-weight: 700; color: #047857; font-size: 14px;")
-        grid.addWidget(lbl_tgt_title, 4, 0, 1, 2)
+        # 目标端（同样与首行合并，保持紧凑）
+        lbl_tgt_title = QLabel("目标端")
+        lbl_tgt_title.setStyleSheet("font-weight: 700; color: #047857; font-size: 13px;")
+        lbl_tgt_title.setFixedHeight(18)
+        grid.addWidget(lbl_tgt_title, 4, 0)
 
-        grid.addWidget(QLabel("目标数据源:"), 5, 0)
         tgt_ds_layout = QHBoxLayout()
+        tgt_ds_layout.setContentsMargins(0, 0, 0, 0)
+        tgt_ds_layout.setSpacing(6)
+        tgt_ds_layout.addWidget(QLabel("数据源:"))
         self.combo_tgt_ds = QComboBox()
         self.combo_tgt_ds.currentIndexChanged.connect(self._on_tgt_ds_changed)
+        tgt_ds_layout.addWidget(self.combo_tgt_ds, 1)
+        self.lbl_tgt_db_type = QLabel("-")
+        self.lbl_tgt_db_type.setStyleSheet(
+            "color: #047857; background: #d1fae5; border: 1px solid #a7f3d0;"
+            " border-radius: 8px; padding: 1px 8px; font-size: 12px;"
+        )
+        self.lbl_tgt_db_type.setToolTip("目标端数据库类型")
+        self.lbl_tgt_db_type.setMinimumWidth(84)
+        tgt_ds_layout.addWidget(self.lbl_tgt_db_type)
         self.btn_refresh_tgt_ds = QPushButton()
         self.btn_refresh_tgt_ds.setObjectName("IconButton")
         self.btn_refresh_tgt_ds.setIcon(get_icon("refresh", "#047857", 14))
         self.btn_refresh_tgt_ds.setToolTip("刷新数据源列表")
         self.btn_refresh_tgt_ds.clicked.connect(self._refresh_datasources)
-        tgt_ds_layout.addWidget(self.combo_tgt_ds, 1)
         tgt_ds_layout.addWidget(self.btn_refresh_tgt_ds)
-        grid.addLayout(tgt_ds_layout, 5, 1)
+        grid.addLayout(tgt_ds_layout, 4, 1)
 
-        grid.addWidget(QLabel("目标数据库:"), 6, 0)
+        grid.addWidget(QLabel("目标数据库:"), 5, 0)
         tgt_db_layout = QHBoxLayout()
+        tgt_db_layout.setContentsMargins(0, 0, 0, 0)
+        tgt_db_layout.setSpacing(6)
         self.combo_tgt_db = DatabaseComboBox(placeholder="选择已有数据库或直接输入新建库名")
         self.btn_refresh_tgt_db = QPushButton()
         self.btn_refresh_tgt_db.setObjectName("IconButton")
@@ -274,7 +379,36 @@ class MainWindow(QMainWindow):
         self.btn_refresh_tgt_db.clicked.connect(self._load_tgt_databases)
         tgt_db_layout.addWidget(self.combo_tgt_db, 1)
         tgt_db_layout.addWidget(self.btn_refresh_tgt_db)
-        grid.addLayout(tgt_db_layout, 6, 1)
+        grid.addLayout(tgt_db_layout, 5, 1)
+
+        grid.addWidget(QLabel("目标模式:"), 6, 0)
+        tgt_schema_layout = QHBoxLayout()
+        tgt_schema_layout.setContentsMargins(0, 0, 0, 0)
+        tgt_schema_layout.setSpacing(6)
+        self.combo_tgt_schema = SchemaComboBox(placeholder="选择或输入目标模式（默认 dbo）")
+        self.combo_tgt_schema.setToolTip(
+            "表将迁移到该模式（Schema）。可下拉选择已有模式，也可直接输入新模式名；\n"
+            "PostgreSQL 会自动执行 CREATE SCHEMA，SQL Server 会自动建模式。"
+        )
+        self.btn_refresh_tgt_schema = QPushButton()
+        self.btn_refresh_tgt_schema.setObjectName("IconButton")
+        self.btn_refresh_tgt_schema.setIcon(get_icon("refresh", "#047857", 14))
+        self.btn_refresh_tgt_schema.setToolTip("刷新模式列表")
+        self.btn_refresh_tgt_schema.clicked.connect(self._load_tgt_schemas)
+        tgt_schema_layout.addWidget(self.combo_tgt_schema, 1)
+        tgt_schema_layout.addWidget(self.btn_refresh_tgt_schema)
+        grid.addLayout(tgt_schema_layout, 6, 1)
+
+        grid.setColumnStretch(0, 0)
+        grid.setColumnStretch(1, 1)
+
+        # 库变更时联动刷新模式列表（activated 仅在用户真实选择时触发，避免逐字查询数据库）
+        self.combo_src_db.activated.connect(lambda _=0: self._load_src_schemas())
+        self.combo_tgt_db.activated.connect(lambda _=0: self._load_tgt_schemas())
+
+        # 初始即展示默认模式（历史数据均为 SQL Server，默认 dbo）
+        self._reset_schema_combo(self.combo_src_schema, None)
+        self._reset_schema_combo(self.combo_tgt_schema, None)
 
         layout.addWidget(grid_card)
 
@@ -354,19 +488,26 @@ class MainWindow(QMainWindow):
         lbl_recreate_desc = QLabel("    • 彻底解决主键类型重构、复杂约束冲突等普通 ALTER 无法处理的问题。\n    • 自动解除引用该表的外键约束，执行 DROP TABLE 后全新建立结构。")
         lbl_recreate_desc.setStyleSheet("color: #64748b; font-size: 12px; margin-bottom: 6px;")
 
-        self.rb_strategy_skip = QRadioButton("策略 C：目标表已存在则跳过 (Skip If Exists)")
+        self.rb_strategy_truncate = QRadioButton("策略 C：仅数据先删后增 (Truncate and Reload) - 【数据全量重灌】")
+        lbl_truncate_desc = QLabel("    • 目标表已存在时，保持其现有表结构、索引与约束不变，只清空数据后按源表重新写入。\n    • 适合同步表结构不变、仅需定期全量刷新存量数据的场景；未勾选“迁移数据”的表结构保持不变。")
+        lbl_truncate_desc.setStyleSheet("color: #64748b; font-size: 12px; margin-bottom: 6px;")
+
+        self.rb_strategy_skip = QRadioButton("策略 D：目标表已存在则跳过 (Skip If Exists)")
         lbl_skip_desc = QLabel("    • 目标库已存在的表保持原样，只迁移目标库缺失的新表。")
         lbl_skip_desc.setStyleSheet("color: #64748b; font-size: 12px; margin-bottom: 6px;")
 
         self.strategy_group = QButtonGroup()
         self.strategy_group.addButton(self.rb_strategy_diff)
         self.strategy_group.addButton(self.rb_strategy_recreate)
+        self.strategy_group.addButton(self.rb_strategy_truncate)
         self.strategy_group.addButton(self.rb_strategy_skip)
 
         c_layout.addWidget(self.rb_strategy_diff)
         c_layout.addWidget(lbl_diff_desc)
         c_layout.addWidget(self.rb_strategy_recreate)
         c_layout.addWidget(lbl_recreate_desc)
+        c_layout.addWidget(self.rb_strategy_truncate)
+        c_layout.addWidget(lbl_truncate_desc)
         c_layout.addWidget(self.rb_strategy_skip)
         c_layout.addWidget(lbl_skip_desc)
 
@@ -568,13 +709,61 @@ class MainWindow(QMainWindow):
     # ==================== 逻辑处理与导航 ====================
 
     def _update_step_indicator(self, current_step: int):
-        for i, lbl in enumerate(self.step_labels):
+        self._current_step_idx = current_step
+        for i, btn in enumerate(self.step_buttons):
+            reachable = (i <= self._max_reached_step) and not self._step_nav_locked
             if i == current_step:
-                lbl.setStyleSheet("font-weight: 700; color: #1d4ed8; background-color: #eff6ff; border: 1px solid #bfdbfe; border-radius: 6px; padding: 4px 10px;")
-            elif i < current_step:
-                lbl.setStyleSheet("font-weight: 600; color: #15803d; background-color: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 6px; padding: 4px 10px;")
+                style = STEP_NAV_STYLE_CURRENT
+            elif i < current_step or reachable:
+                style = STEP_NAV_STYLE_VISITED
             else:
-                lbl.setStyleSheet("font-weight: normal; color: #94a3b8; padding: 4px 10px;")
+                style = STEP_NAV_STYLE_LOCKED
+            btn.setStyleSheet(style)
+            # 执行期间整排禁用；未到达的步骤同样禁用
+            btn.setEnabled((not self._step_nav_locked) and (i == current_step or reachable))
+            btn.setCursor(Qt.PointingHandCursor if btn.isEnabled() else Qt.ArrowCursor)
+            if self._step_nav_locked:
+                btn.setToolTip("迁移任务执行中，暂不可切换步骤")
+            elif i == current_step:
+                btn.setToolTip("当前所处步骤")
+            elif reachable:
+                btn.setToolTip("点击回到该步骤")
+            else:
+                btn.setToolTip("请按顺序完成前面的步骤后解锁")
+
+    def _on_step_nav_clicked(self, target_idx: int):
+        """步骤指示器点击门控入口：按需复跑前置校验链，避免点出空页面。"""
+        if self._step_nav_locked:
+            return
+        if target_idx == self._current_step_idx:
+            return
+        if not (0 <= target_idx < self.stacked_widget.count()):
+            return
+        if target_idx > self._max_reached_step:
+            return
+
+        # 回到步骤 1 无需任何校验，已填数据原样保留
+        if target_idx == 0:
+            self._set_current_step(0)
+            return
+
+        # 步骤 5（执行监控）只回看日志，无需复跑前置校验，避免闪切页面
+        if target_idx == 4:
+            self._set_current_step(4)
+            return
+
+        # 依次校验前置步骤，任一未通过则停留在当前页
+        if not self._goto_step2():
+            return
+        if target_idx == 1:
+            return
+        if not self._goto_step3():
+            return
+        if target_idx == 2:
+            return
+        if not self._goto_step4():
+            return
+        self._set_current_step(3)
 
     def _on_finish_migration_to_toolbox(self):
         self._set_current_step(0)
@@ -587,6 +776,9 @@ class MainWindow(QMainWindow):
 
     def _set_current_step(self, step_idx: int):
         self.stacked_widget.setCurrentIndex(step_idx)
+        # 记录已解锁的最远步骤（步骤5 执行监控由“开始迁移”触发，不参与点击解锁）
+        if step_idx <= 3 and step_idx > self._max_reached_step:
+            self._max_reached_step = step_idx
         self._update_step_indicator(step_idx)
 
     def _refresh_datasources(self):
@@ -604,12 +796,15 @@ class MainWindow(QMainWindow):
         self.combo_tgt_ds.clear()
 
         for ds in self.all_datasources:
-            display = f"{ds['name']} ({ds['host']}:{ds['port']})"
+            display = format_datasource_item(ds)
             self.combo_src_ds.addItem(display, ds["id"])
             self.combo_tgt_ds.addItem(display, ds["id"])
 
         self.combo_src_ds.blockSignals(False)
         self.combo_tgt_ds.blockSignals(False)
+
+        # 数据源列表变化后立即同步两端数据库类型徽标
+        self._update_db_type_labels()
 
         # 恢复选择或默认选择第一项与第二项
         if self.all_datasources:
@@ -630,6 +825,12 @@ class MainWindow(QMainWindow):
             else:
                 self.combo_tgt_ds.setCurrentIndex(0)
             self._load_tgt_databases()
+        else:
+            # 无数据源时清空下拉并回落默认模式（SQL Server 默认 dbo）
+            self.combo_src_db.clear_items()
+            self.combo_tgt_db.clear_items()
+            self._reset_schema_combo(getattr(self, "combo_src_schema", None), None)
+            self._reset_schema_combo(getattr(self, "combo_tgt_schema", None), None)
 
         if hasattr(self, "export_widget") and self.export_widget:
             self.export_widget._refresh_datasources()
@@ -644,132 +845,283 @@ class MainWindow(QMainWindow):
         return None
 
     def _on_src_ds_changed(self):
+        self._update_db_type_labels()
         self._load_src_databases()
 
+    def _update_db_type_labels(self):
+        """同步来源端/目标端数据源的数据库类型徽标展示。"""
+        for combo, label in (
+            (getattr(self, "combo_src_ds", None), getattr(self, "lbl_src_db_type", None)),
+            (getattr(self, "combo_tgt_ds", None), getattr(self, "lbl_tgt_db_type", None)),
+        ):
+            if combo is None or label is None:
+                continue
+            type_label = datasource_type_label(self._get_selected_ds(combo))
+            label.setText(type_label or "-")
+
+    def _current_target_db_type(self) -> str:
+        """获取当前选中目标数据源的数据库类型，缺省按 SQL Server。"""
+        ds = self._get_selected_ds(self.combo_tgt_ds)
+        if ds:
+            return ds.get("db_type") or "sqlserver"
+        return "sqlserver"
+
+    def _current_source_db_type(self) -> str:
+        """获取当前选中来源数据源的数据库类型，缺省按 SQL Server。"""
+        ds = self._get_selected_ds(self.combo_src_ds)
+        if ds:
+            return ds.get("db_type") or "sqlserver"
+        return "sqlserver"
+
     def _on_tgt_ds_changed(self):
+        self._update_db_type_labels()
         self._load_tgt_databases()
 
     def _load_src_databases(self):
         ds = self._get_selected_ds(self.combo_src_ds)
         if not ds:
             self.combo_src_db.set_databases([])
+            self._reset_schema_combo(self.combo_src_schema, None)
             return
         try:
-            with MSSQLConnection(ds, database="master") as conn:
+            with DatabaseConnection(ds, database=None) as conn:
                 dbs = conn.get_databases()
                 self.combo_src_db.set_databases(dbs)
+            # 数据库列表就绪后联动加载模式
+            self._load_src_schemas()
         except Exception as e:
             self.combo_src_db.set_databases([])
-            QMessageBox.warning(self, "连接提示", f"无法获取来源端数据库列表：\n\n{e}")
+            self._reset_schema_combo(self.combo_src_schema, ds.get("db_type"))
+            # 自动流程（启动/切换数据源触发），不弹模态框，落日志 + 状态栏
+            logger.warning("无法获取来源端数据库列表：%s", e)
+            Notifier.warning(
+                self, "连接提示",
+                f"无法获取来源端数据库列表：\n\n{e}",
+                non_blocking=True,
+            )
 
     def _load_tgt_databases(self):
         ds = self._get_selected_ds(self.combo_tgt_ds)
         if not ds:
             self.combo_tgt_db.set_databases([])
+            self._reset_schema_combo(self.combo_tgt_schema, None)
             return
         try:
-            with MSSQLConnection(ds, database="master") as conn:
+            with DatabaseConnection(ds, database=None) as conn:
                 dbs = conn.get_databases()
                 self.combo_tgt_db.set_databases(dbs)
+            self._load_tgt_schemas()
         except Exception as e:
             # 允许手动输入新库名，不阻断，保留当前可能已输入的内容
             self.combo_tgt_db.set_databases([])
+            self._reset_schema_combo(self.combo_tgt_schema, ds.get("db_type"))
+            # 目标端同样属于自动流程，仅记录日志与状态栏提示
+            logger.warning("无法获取目标端数据库列表：%s", e)
+            Notifier.warning(
+                self, "连接提示",
+                f"无法获取目标端数据库列表：\n\n{e}",
+                non_blocking=True,
+            )
+
+    # ---------------- 模式（Schema）选择 ----------------
+    @staticmethod
+    def _default_schema_for(db_type: Optional[str]) -> str:
+        """按数据库类型返回默认模式名（SQL Server 历史数据默认 dbo）。"""
+        try:
+            return get_dialect(db_type).default_schema()
+        except Exception:
+            return "dbo"
+
+    def _reset_schema_combo(self, combo, db_type: Optional[str]):
+        """无数据源/无库时的模式下拉降级：保留默认模式文本。"""
+        if combo is None:
+            return
+        default = self._default_schema_for(db_type)
+        combo.set_schemas([], default_text=default)
+
+    def _load_schemas_into(self, combo, ds: Optional[Dict[str, Any]], db: str, side: str):
+        """加载指定端数据库的模式列表并默认选中 dbo（若存在）。"""
+        if combo is None:
+            return
+        db_type = (ds or {}).get("db_type")
+        default = self._default_schema_for(db_type)
+        if not ds or not db:
+            # 未选库时保留默认模式（如 dbo），允许用户先看到默认值
+            combo.set_schemas([], default_text=default)
+            return
+        try:
+            with DatabaseConnection(ds, database=db) as conn:
+                schemas = conn.get_schemas()
+            if default and default not in schemas:
+                schemas = [default] + list(schemas)
+            combo.set_schemas(schemas, default_text=default)
+        except Exception as e:
+            combo.set_schemas([], default_text=default)
+            logger.warning("无法获取%s模式列表：%s", side, e)
+            Notifier.warning(
+                self, "连接提示",
+                f"无法获取{side}模式列表：\n\n{e}",
+                non_blocking=True,
+            )
+
+    def _load_src_schemas(self):
+        ds = self._get_selected_ds(self.combo_src_ds)
+        db = self.combo_src_db.currentText().strip()
+        self._load_schemas_into(
+            getattr(self, "combo_src_schema", None), ds, db, "来源端"
+        )
+
+    def _load_tgt_schemas(self):
+        ds = self._get_selected_ds(self.combo_tgt_ds)
+        db = self.combo_tgt_db.currentText().strip()
+        self._load_schemas_into(
+            getattr(self, "combo_tgt_schema", None), ds, db, "目标端"
+        )
+
+    def _current_source_schema(self) -> str:
+        combo = getattr(self, "combo_src_schema", None)
+        schema = combo.current_schema() if combo is not None else ""
+        return schema or self._default_schema_for(self._current_source_db_type())
+
+    def _current_target_schema(self) -> str:
+        combo = getattr(self, "combo_tgt_schema", None)
+        schema = combo.current_schema() if combo is not None else ""
+        return schema or self._default_schema_for(self._current_target_db_type())
 
 
     def _load_source_objects(
         self,
         src_ds: Dict[str, Any],
         src_db: str,
-        preserve_config: Optional[List[Dict[str, Any]]] = None
+        preserve_config: Optional[List[Dict[str, Any]]] = None,
+        target_db_type: Optional[str] = None,
+        src_schema: Optional[str] = None,
     ) -> bool:
         """从源数据库拉取表与视图对象清单并注入到选择器中"""
+        if src_schema is None:
+            src_schema = self._current_source_schema()
         try:
-            with MSSQLConnection(src_ds, database=src_db) as conn:
+            with DatabaseConnection(src_ds, database=src_db) as conn:
                 extractor = DatabaseMetadataExtractor(conn)
-                objects = extractor.list_objects()
+                objects = extractor.list_objects(schema=src_schema)
                 self.loaded_objects = objects
 
                 def _fetch_view_sql(schema: str, name: str) -> str:
-                    with MSSQLConnection(src_ds, database=src_db) as c:
+                    with DatabaseConnection(src_ds, database=src_db) as c:
                         ext = DatabaseMetadataExtractor(c)
                         v_meta = ext.extract_view(schema, name)
                         return v_meta.definition
 
+                def _fetch_columns(schema: str, name: str):
+                    with DatabaseConnection(src_ds, database=src_db) as c:
+                        ext = DatabaseMetadataExtractor(c)
+                        table_meta = ext.extract_table(schema, name)
+                        return table_meta.columns
+
                 self.object_selector.set_source_view_fetcher(_fetch_view_sql)
+                self.object_selector.set_column_fetcher(_fetch_columns)
+                # 同步源/目标数据库类型，供表结构对照做跨库类型映射
+                self.object_selector.set_db_types(
+                    (src_ds or {}).get("db_type", "sqlserver"),
+                    target_db_type or self._current_target_db_type(),
+                )
                 self.object_selector.load_objects(objects, preserve_config=preserve_config)
-                self._loaded_ds_key = (src_ds["id"], src_db)
+                self._loaded_ds_key = (src_ds["id"], src_db, src_schema)
                 return True
         except Exception as e:
-            QMessageBox.critical(self, "读取数据库对象失败", f"无法提取数据库 [{src_db}] 元数据: {e}")
+            logger.error("无法提取数据库 [%s] 元数据：%s", src_db, e)
+            Notifier.critical(self, "读取数据库对象失败", f"无法提取数据库 [{src_db}] 元数据: {e}")
             return False
 
-    def _goto_step2(self):
+    def _goto_step2(self) -> bool:
         src_ds = self._get_selected_ds(self.combo_src_ds)
         tgt_ds = self._get_selected_ds(self.combo_tgt_ds)
         src_db = self.combo_src_db.currentText().strip()
         tgt_db = self.combo_tgt_db.currentText().strip()
 
         if not src_ds or not tgt_ds:
-            QMessageBox.warning(self, "提示", "请选择来源和目标数据源！如果尚未配置，请点击右上角【数据源配置】。")
-            return
+            Notifier.warning(self, "提示", "请选择来源和目标数据源！如果尚未配置，请点击右上角【数据源配置】。")
+            return False
         if not src_db:
-            QMessageBox.warning(self, "提示", "请选择来源数据库！")
-            return
+            Notifier.warning(self, "提示", "请选择来源数据库！")
+            return False
         if not tgt_db:
-            QMessageBox.warning(self, "提示", "请选择或输入目标数据库！")
-            return
+            Notifier.warning(self, "提示", "请选择或输入目标数据库！")
+            return False
 
-        current_key = (src_ds["id"], src_db)
-        # 如果来源数据源与库未变，且已经载入过对象，完整保留用户已做的所有勾选、模式与SQL调整直接进入步骤2
+        current_key = (src_ds["id"], src_db, self._current_source_schema())
+        # 如果来源数据源、库与模式均未变，且已经载入过对象，完整保留用户已做的所有勾选、模式与SQL调整直接进入步骤2
         if self._loaded_ds_key == current_key and self.object_selector.has_objects():
+            # 目标库类型可能已变更，需同步给结构对照模块
+            self.object_selector.set_db_types(
+                src_ds.get("db_type", "sqlserver"),
+                tgt_ds.get("db_type", "sqlserver"),
+            )
             self._set_current_step(1)
-            return
+            return True
 
-        if not self._load_source_objects(src_ds, src_db):
-            return
+        if not self._load_source_objects(
+            src_ds, src_db, target_db_type=tgt_ds.get("db_type", "sqlserver")
+        ):
+            return False
 
         self._set_current_step(1)
+        return True
 
     def _on_rescan_step2_objects(self):
         """步骤2中手动重新扫描源库并保留现有规则与SQL自定义"""
         src_ds = self._get_selected_ds(self.combo_src_ds)
         src_db = self.combo_src_db.currentText().strip()
         if not src_ds or not src_db:
-            QMessageBox.warning(self, "提示", "请先在第一步选择有效的来源数据源与数据库！")
+            Notifier.warning(self, "提示", "请先在第一步选择有效的来源数据源与数据库！")
             return
 
         current_configs = self.object_selector.get_all_objects_config()
-        if self._load_source_objects(src_ds, src_db, preserve_config=current_configs):
-            QMessageBox.information(
+        tgt_ds = self._get_selected_ds(self.combo_tgt_ds)
+        if self._load_source_objects(
+            src_ds, src_db, preserve_config=current_configs,
+            target_db_type=(tgt_ds or {}).get("db_type", "sqlserver"),
+        ):
+            Notifier.information(
                 self, "重新扫描成功",
                 "已从源数据库重新获取最新表与视图列表，并为您完整保留了已有的规则设置与SQL调整！"
             )
 
-    def _goto_step3(self):
+    def _goto_step3(self) -> bool:
         selected = self.object_selector.get_selected_objects()
         if not selected:
-            QMessageBox.warning(self, "提示", "请至少勾选一个要迁移的表或视图！")
-            return
+            Notifier.warning(self, "提示", "请至少勾选一个要迁移的表或视图！")
+            return False
         self._set_current_step(2)
+        return True
 
     def _get_current_strategy(self) -> str:
         if self.rb_strategy_recreate.isChecked():
             return "recreate"
+        elif self.rb_strategy_truncate.isChecked():
+            return "truncate"
         elif self.rb_strategy_skip.isChecked():
             return "skip"
         return "diff"
 
-    def _goto_step4(self):
+    def _goto_step4(self) -> bool:
         src_ds = self._get_selected_ds(self.combo_src_ds)
         tgt_ds = self._get_selected_ds(self.combo_tgt_ds)
         src_db = self.combo_src_db.currentText().strip()
         tgt_db = self.combo_tgt_db.currentText().strip()
+        src_schema = self._current_source_schema()
+        tgt_schema = self._current_target_schema()
         strategy = self._get_current_strategy()
         selected = self.object_selector.get_selected_objects()
+
+        if not selected:
+            Notifier.warning(self, "提示", "请至少勾选一个要迁移的表或视图！")
+            return False
 
         strat_name = {
             "diff": "智能增量比对更新 (Smart Alter / Diff)",
             "recreate": "表结构先删后建兜底方案 (Drop and Recreate)",
+            "truncate": "仅数据先删后增 (Truncate and Reload)",
             "skip": "目标已存在则跳过 (Skip If Exists)"
         }[strategy]
 
@@ -780,11 +1132,15 @@ class MainWindow(QMainWindow):
         views_with_custom_sql = [v for v in views if v.get("custom_sql")]
 
         custom_view_info = f"，其中自定义SQL: <b>{len(views_with_custom_sql)}</b> 个" if views_with_custom_sql else ""
-        src_str = f"{src_ds['name']} ({src_ds['host']}:{src_ds['port']})" if src_ds else "(未指定)"
-        tgt_str = f"{tgt_ds['name']} ({tgt_ds['host']}:{tgt_ds['port']})" if tgt_ds else "(未指定)"
+        src_str = (
+            f"{format_datasource_item(src_ds)}" if src_ds else "(未指定)"
+        )
+        tgt_str = (
+            f"{format_datasource_item(tgt_ds)}" if tgt_ds else "(未指定)"
+        )
         summary_text = f"""
-        <b>来源环境：</b> {src_str} → 数据库: <code>{src_db or '(未指定)'}</code><br>
-        <b>目标环境：</b> {tgt_str} → 数据库: <code>{tgt_db or '(未指定)'}</code><br>
+        <b>来源环境：</b> {src_str} → 数据库: <code>{src_db or '(未指定)'}</code> → 模式: <code>{src_schema or '(默认)'}</code><br>
+        <b>目标环境：</b> {tgt_str} → 数据库: <code>{tgt_db or '(未指定)'}</code> → 模式: <code>{tgt_schema or '(默认)'}</code><br>
         <b>冲突处理策略：</b> <font color="#2563eb"><b>{strat_name}</b></font><br>
         <b>待迁移对象：</b> 共 <b>{len(selected)}</b> 项<br>
         &nbsp;&nbsp;• 普通表: <b>{len(tables)}</b> 张（包含数据: <b>{len(tables_with_data)}</b> 张，仅结构: <b>{len(tables_schema_only)}</b> 张）<br>
@@ -806,6 +1162,7 @@ class MainWindow(QMainWindow):
 
         self.txt_preview_objects.setPlainText("\n".join(lines))
         self._set_current_step(3)
+        return True
 
     def _on_save_plan(self):
         """保存当前配置为方案/规则（支持选择并覆盖已有规则）"""
@@ -831,6 +1188,8 @@ class MainWindow(QMainWindow):
             "target_ds_id": tgt_ds["id"] if tgt_ds else None,
             "source_db": src_db,
             "target_db": tgt_db,
+            "source_schema": self._current_source_schema(),
+            "target_schema": self._current_target_schema(),
             "strategy": strategy,
             "objects_config": selected
         }
@@ -838,12 +1197,12 @@ class MainWindow(QMainWindow):
         try:
             saved_id = self.storage.save_plan(plan_data)
             self.current_plan_id = saved_id
-            QMessageBox.information(
+            Notifier.information(
                 self, "成功",
                 f"迁移方案/规则 [{plan_name}] 已成功保存！随时可在【方案管理】中复用。"
             )
         except Exception as e:
-            QMessageBox.critical(self, "保存失败", f"保存方案/规则出错: {e}")
+            Notifier.critical(self, "保存失败", f"保存方案/规则出错: {e}")
 
     def _open_plan_dialog(self):
         dlg = PlanDialog(self, plan_type="migration")
@@ -880,10 +1239,26 @@ class MainWindow(QMainWindow):
         else:
             self.combo_tgt_db.setCurrentText(plan.get("target_db", ""))
 
+        # 2.1 模式（Schema）：列表就绪后按方案还原，缺省回落方言默认（dbo）
+        self._load_src_schemas()
+        self._load_tgt_schemas()
+        if plan.get("source_schema"):
+            self.combo_src_schema.set_schemas(
+                [self.combo_src_schema.itemText(i) for i in range(self.combo_src_schema.count())],
+                default_text=plan["source_schema"],
+            )
+        if plan.get("target_schema"):
+            self.combo_tgt_schema.set_schemas(
+                [self.combo_tgt_schema.itemText(i) for i in range(self.combo_tgt_schema.count())],
+                default_text=plan["target_schema"],
+            )
+
         # 3. 策略
         strat = plan.get("strategy", "diff")
         if strat == "recreate":
             self.rb_strategy_recreate.setChecked(True)
+        elif strat == "truncate":
+            self.rb_strategy_truncate.setChecked(True)
         elif strat == "skip":
             self.rb_strategy_skip.setChecked(True)
         else:
@@ -899,7 +1274,7 @@ class MainWindow(QMainWindow):
         # 确保切换到迁移页面并直接跳转到确认步骤
         self.root_stack.setCurrentIndex(1)
         self._goto_step4()
-        QMessageBox.information(self, "方案已载入", f"已成功载入方案 [{plan.get('name')}]，已为您自动定位到确认页！")
+        Notifier.information(self, "方案已载入", f"已成功载入方案 [{plan.get('name')}]，已为您自动定位到确认页！")
 
     def _open_datasource_dialog(self):
         dlg = DataSourceDialog(self)
@@ -916,7 +1291,7 @@ class MainWindow(QMainWindow):
 
         # 危险操作确认弹窗
         if has_recreate:
-            ans = QMessageBox.warning(
+            ans = Notifier.warning(
                 self, "高风险操作二次确认",
                 "您当前选择了【表结构先删后建兜底方案】！\n目标表如果存在，将被 DROP 彻底删除并重建。\n"
                 "若未勾选“迁移数据”，目标表现存数据将全部清空且无法恢复！\n\n确定要继续执行吗？",
@@ -925,6 +1300,22 @@ class MainWindow(QMainWindow):
             )
             if ans != QMessageBox.Yes:
                 return
+        elif strategy == "truncate":
+            tables_to_reload = [
+                o for o in selected
+                if o.get("type", "TABLE") == "TABLE" and o.get("migrate_data")
+            ]
+            if tables_to_reload:
+                ans = Notifier.warning(
+                    self, "数据覆盖二次确认",
+                    f"您当前选择了【仅数据先删后增 (Truncate and Reload)】！\n"
+                    f"其中 {len(tables_to_reload)} 张目标库已存在的表，其现有数据将被【全部清空】\n"
+                    f"后按源表数据重新写入（表结构、索引与约束保持不变）。\n\n确定要继续执行吗？",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No
+                )
+                if ans != QMessageBox.Yes:
+                    return
 
         src_ds = self._get_selected_ds(self.combo_src_ds)
         tgt_ds = self._get_selected_ds(self.combo_tgt_ds)
@@ -937,10 +1328,14 @@ class MainWindow(QMainWindow):
             source_db=src_db,
             target_db=tgt_db,
             strategy=strategy,
-            objects=selected
+            objects=selected,
+            source_schema=self._current_source_schema(),
+            target_schema=self._current_target_schema(),
         )
 
         # 界面初始化
+        self._step_nav_locked = True
+        self._max_reached_step = max(self._max_reached_step, 4)  # 执行过任务后步骤5 可回看
         self._set_current_step(4)
         self.progress_bar.setValue(0)
         self.lbl_exec_icon.setPixmap(get_pixmap("rocket", "#2563eb", 18))
@@ -985,6 +1380,8 @@ class MainWindow(QMainWindow):
 
     @Slot(bool, dict)
     def _on_worker_finished(self, success: bool, summary: dict):
+        self._step_nav_locked = False
+        self._update_step_indicator(self._current_step_idx)
         self.progress_bar.setValue(100)
         self.btn_cancel_migration.setEnabled(False)
         self.btn_back_to_step2.setEnabled(True)
@@ -994,7 +1391,7 @@ class MainWindow(QMainWindow):
             self.lbl_exec_icon.setPixmap(get_pixmap("check_circle", "#16a34a", 18))
             self.lbl_exec_status.setText("迁移全部圆满完成！")
             self.lbl_exec_status.setStyleSheet("font-size: 14px; font-weight: bold; color: #16a34a;")
-            QMessageBox.information(
+            Notifier.information(
                 self, "迁移完成",
                 f"恭喜！所有选定对象已成功迁移完成。\n"
                 f"表: {summary.get('tables_processed', 0)} 张\n"
@@ -1006,7 +1403,7 @@ class MainWindow(QMainWindow):
             self.lbl_exec_icon.setPixmap(get_pixmap("alert_triangle", "#dc2626", 18))
             self.lbl_exec_status.setText(f"迁移完成，部分对象存在异常 (失败 {summary.get('failed_count', 0)} 项)")
             self.lbl_exec_status.setStyleSheet("font-size: 14px; font-weight: bold; color: #dc2626;")
-            QMessageBox.warning(
+            Notifier.warning(
                 self, "执行告警",
                 f"迁移已结束，但有 {summary.get('failed_count', 0)} 个对象失败。\n"
                 f"详情请检查下方控制台日志。"
@@ -1016,7 +1413,7 @@ class MainWindow(QMainWindow):
         text = self.log_console.toPlainText()
         from PySide6.QtGui import QGuiApplication
         QGuiApplication.clipboard().setText(text)
-        QMessageBox.information(self, "提示", "日志已复制到剪贴板！")
+        Notifier.information(self, "提示", "日志已复制到剪贴板！")
 
     def _export_log(self):
         text = self.log_console.toPlainText()
@@ -1028,9 +1425,9 @@ class MainWindow(QMainWindow):
             try:
                 with open(path, "w", encoding="utf-8") as f:
                     f.write(text)
-                QMessageBox.information(self, "成功", f"日志已成功导出至:\n{path}")
+                Notifier.information(self, "成功", f"日志已成功导出至:\n{path}")
             except Exception as e:
-                QMessageBox.critical(self, "失败", f"导出日志失败: {e}")
+                Notifier.critical(self, "失败", f"导出日志失败: {e}")
 
     def _clear_log(self):
         self.log_console.clear()

@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt, Signal
 from ..core.storage import AppStorage
 from .icons import get_icon
+from .notify import Notifier
 
 
 class PlanDialog(QDialog):
@@ -111,6 +112,7 @@ class PlanDialog(QDialog):
             strategy_map = {
                 "diff": "智能比对",
                 "recreate": "先删后建兜底",
+                "truncate": "数据先删后增",
                 "skip": "已存在则跳过"
             }
 
@@ -135,7 +137,7 @@ class PlanDialog(QDialog):
     def _on_load_selected(self):
         plan = self._get_selected_plan()
         if not plan:
-            QMessageBox.information(self, "提示", "请先选择一个要载入的方案！")
+            Notifier.information(self, "提示", "请先选择一个要载入的方案！")
             return
         self.plan_loaded.emit(plan)
         self.accept()
@@ -143,9 +145,9 @@ class PlanDialog(QDialog):
     def _on_delete_selected(self):
         plan = self._get_selected_plan()
         if not plan:
-            QMessageBox.information(self, "提示", "请先选择要删除的方案！")
+            Notifier.information(self, "提示", "请先选择要删除的方案！")
             return
-        ans = QMessageBox.question(
+        ans = Notifier.question(
             self, "确认删除",
             f"确定要删除方案 [{plan['name']}] 吗？",
             QMessageBox.Yes | QMessageBox.No
@@ -160,7 +162,7 @@ class PlanDialog(QDialog):
     def _on_rename_selected(self):
         plan = self._get_selected_plan()
         if not plan:
-            QMessageBox.information(self, "提示", "请先选择要修改名称的方案！")
+            Notifier.information(self, "提示", "请先选择要修改名称的方案！")
             return
 
         current_name = plan.get("name", "")
@@ -175,7 +177,7 @@ class PlanDialog(QDialog):
 
         new_name = new_name.strip()
         if not new_name:
-            QMessageBox.warning(self, "提示", "方案名称不能为空！")
+            Notifier.warning(self, "提示", "方案名称不能为空！")
             return
 
         if new_name == current_name:
@@ -186,7 +188,7 @@ class PlanDialog(QDialog):
                 self.storage.rename_export_plan(plan["id"], new_name)
             else:
                 self.storage.rename_plan(plan["id"], new_name)
-            QMessageBox.information(self, "成功", f"方案名称已成功修改为【{new_name}】！")
+            Notifier.information(self, "成功", f"方案名称已成功修改为【{new_name}】！")
             self._load_plans()
             # 自动重新高亮选中该行
             for r in range(self.table.rowCount()):
@@ -195,7 +197,7 @@ class PlanDialog(QDialog):
                     self.table.selectRow(r)
                     break
         except Exception as e:
-            QMessageBox.critical(self, "修改失败", f"修改方案名称出错: {e}")
+            Notifier.critical(self, "修改失败", f"修改方案名称出错: {e}")
 
     def _show_context_menu(self, pos):
         plan = self._get_selected_plan()
@@ -470,6 +472,7 @@ class SavePlanDialog(QDialog):
                 strategy_map = {
                     "diff": "智能比对更新",
                     "recreate": "先删后建兜底",
+                    "truncate": "数据先删后增",
                     "skip": "已存在则跳过"
                 }
                 strat_label = strategy_map.get(plan.get("strategy", ""), plan.get("strategy", "智能比对"))
@@ -513,10 +516,10 @@ class SavePlanDialog(QDialog):
             plan_id = self.combo_plans.currentData()
             plan = self.plans_by_id.get(plan_id)
             if not plan:
-                QMessageBox.warning(self, "提示", "请先选择要覆盖的已有方案/规则！")
+                Notifier.warning(self, "提示", "请先选择要覆盖的已有方案/规则！")
                 return
 
-            ans = QMessageBox.question(
+            ans = Notifier.question(
                 self, "确认覆盖规则",
                 f"确定要覆盖已有方案/规则【{plan['name']}】吗？\n\n原规则的所有配置将被当前向导中的配置完全替换。",
                 QMessageBox.Yes | QMessageBox.No,
@@ -531,14 +534,14 @@ class SavePlanDialog(QDialog):
         else:
             name = self.edit_name.text().strip()
             if not name:
-                QMessageBox.warning(self, "提示", "请输入新规则/方案名称！")
+                Notifier.warning(self, "提示", "请输入新规则/方案名称！")
                 self.edit_name.setFocus()
                 return
 
             # 校验同名冲突
             existing = next((p for p in self.plans if p["name"].strip().lower() == name.lower()), None)
             if existing:
-                ans = QMessageBox.question(
+                ans = Notifier.question(
                     self, "规则已存在",
                     f"已存在同名方案/规则【{existing['name']}】！\n\n是否直接覆盖更新该规则？",
                     QMessageBox.Yes | QMessageBox.No,

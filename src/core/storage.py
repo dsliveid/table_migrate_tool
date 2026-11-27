@@ -19,6 +19,19 @@ class AppStorage:
         conn.row_factory = sqlite3.Row
         return conn
 
+    @staticmethod
+    def _ensure_column(cursor, table: str, column: str, ddl: str) -> bool:
+        """确保表中存在指定列，不存在则执行 ALTER TABLE 补充（用于版本平滑升级）。"""
+        try:
+            cursor.execute(f"PRAGMA table_info({table})")
+            existing = {row[1] for row in cursor.fetchall()}
+        except Exception:
+            return False
+        if column in existing:
+            return False
+        cursor.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+        return True
+
     def _init_db(self):
         with self._get_connection() as conn:
             cursor = conn.cursor()
@@ -27,16 +40,26 @@ class AppStorage:
                 CREATE TABLE IF NOT EXISTS datasources (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT UNIQUE NOT NULL,
+                    db_type TEXT DEFAULT 'sqlserver', -- 'sqlserver' / 'mysql' / 'postgresql'
                     host TEXT NOT NULL,
                     port INTEGER DEFAULT 1433,
                     auth_type TEXT DEFAULT 'sql', -- 'sql' or 'windows'
                     username TEXT,
                     password TEXT,                -- 加密存储
+                    database TEXT,                -- 默认数据库（连通性测试/列表拉取时连接的库，空表示按方言默认）
                     extra_params TEXT,            -- JSON 格式存储高级参数
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
             """)
+            # 老版本数据库升级：补充 db_type 列（已有记录默认回填 sqlserver）
+            self._ensure_column(cursor, "datasources", "db_type", "TEXT DEFAULT 'sqlserver'")
+            cursor.execute(
+                "UPDATE datasources SET db_type = 'sqlserver' "
+                "WHERE db_type IS NULL OR TRIM(db_type) = ''"
+            )
+            # 老版本数据库升级：补充 database（默认数据库）列，空值表示未指定
+            self._ensure_column(cursor, "datasources", "database", "TEXT")
             
             # 2. 迁移方案表
             cursor.execute("""
@@ -48,7 +71,9 @@ class AppStorage:
                     target_ds_id INTEGER,
                     source_db TEXT NOT NULL,
                     target_db TEXT NOT NULL,
-                    strategy TEXT DEFAULT 'diff', -- 'diff', 'recreate', 'skip'
+                    source_schema TEXT,           -- 来源模式（Schema），历史 SQL Server 默认 dbo
+                    target_schema TEXT,           -- 目标模式（Schema）
+                    strategy TEXT DEFAULT 'diff', -- 'diff', 'recreate', 'truncate', 'skip'
                     objects_config TEXT NOT NULL, -- JSON 格式存储选定对象列表和规则
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -63,12 +88,17 @@ class AppStorage:
                     description TEXT,
                     source_ds_id INTEGER,
                     source_db TEXT NOT NULL,
+                    source_schema TEXT,              -- 来源模式（Schema），默认 dbo
                     export_mode TEXT DEFAULT 'auto', -- 'auto', 'single_sql', 'zip'
                     objects_config TEXT NOT NULL,    -- JSON 格式存储选定对象列表和规则
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
             """)
+            # 老版本数据库升级：方案表补充模式（Schema）列
+            self._ensure_column(cursor, "migration_plans", "source_schema", "TEXT")
+            self._ensure_column(cursor, "migration_plans", "target_schema", "TEXT")
+            self._ensure_column(cursor, "export_plans", "source_schema", "TEXT")
             conn.commit()
 
     # ==================== 数据源 CRUD ====================
@@ -118,6 +148,7 @@ class AppStorage:
         password = data.get("password", "")
         enc_password = PasswordEncryptor.encrypt(password) if password else ""
         extra_json = json.dumps(data.get("extra_params", {}), ensure_ascii=False)
+        database = (data.get("database") or "").strip()
         
         with self._get_connection() as conn:
             cursor = conn.cursor()
@@ -125,24 +156,26 @@ class AppStorage:
             if ds_id:
                 cursor.execute("""
                     UPDATE datasources
-                    SET name = ?, host = ?, port = ?, auth_type = ?, username = ?, 
-                        password = ?, extra_params = ?, updated_at = ?
+                    SET name = ?, db_type = ?, host = ?, port = ?, auth_type = ?, username = ?, 
+                        password = ?, database = ?, extra_params = ?, updated_at = ?
                     WHERE id = ?
                 """, (
-                    data["name"], data["host"], data.get("port", 1433),
+                    data["name"], data.get("db_type", "sqlserver"),
+                    data["host"], data.get("port", 1433),
                     data.get("auth_type", "sql"), data.get("username", ""),
-                    enc_password, extra_json, now, ds_id
+                    enc_password, database, extra_json, now, ds_id
                 ))
                 conn.commit()
                 return ds_id
             else:
                 cursor.execute("""
-                    INSERT INTO datasources (name, host, port, auth_type, username, password, extra_params, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    INSERT INTO datasources (name, db_type, host, port, auth_type, username, password, database, extra_params, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
-                    data["name"], data["host"], data.get("port", 1433),
+                    data["name"], data.get("db_type", "sqlserver"),
+                    data["host"], data.get("port", 1433),
                     data.get("auth_type", "sql"), data.get("username", ""),
-                    enc_password, extra_json, now, now
+                    enc_password, database, extra_json, now, now
                 ))
                 conn.commit()
                 return cursor.lastrowid
@@ -204,12 +237,14 @@ class AppStorage:
                 cursor.execute("""
                     UPDATE migration_plans
                     SET name = ?, description = ?, source_ds_id = ?, target_ds_id = ?,
-                        source_db = ?, target_db = ?, strategy = ?, objects_config = ?, updated_at = ?
+                        source_db = ?, target_db = ?, source_schema = ?, target_schema = ?,
+                        strategy = ?, objects_config = ?, updated_at = ?
                     WHERE id = ?
                 """, (
                     data["name"], data.get("description", ""),
                     data.get("source_ds_id"), data.get("target_ds_id"),
                     data["source_db"], data["target_db"],
+                    data.get("source_schema"), data.get("target_schema"),
                     data.get("strategy", "diff"), objects_json, now, plan_id
                 ))
                 conn.commit()
@@ -223,12 +258,14 @@ class AppStorage:
                     cursor.execute("""
                         UPDATE migration_plans
                         SET description = ?, source_ds_id = ?, target_ds_id = ?,
-                            source_db = ?, target_db = ?, strategy = ?, objects_config = ?, updated_at = ?
+                            source_db = ?, target_db = ?, source_schema = ?, target_schema = ?,
+                            strategy = ?, objects_config = ?, updated_at = ?
                         WHERE id = ?
                     """, (
                         data.get("description", ""),
                         data.get("source_ds_id"), data.get("target_ds_id"),
                         data["source_db"], data["target_db"],
+                        data.get("source_schema"), data.get("target_schema"),
                         data.get("strategy", "diff"), objects_json, now, existing_id
                     ))
                     conn.commit()
@@ -237,12 +274,14 @@ class AppStorage:
                     cursor.execute("""
                         INSERT INTO migration_plans (
                             name, description, source_ds_id, target_ds_id,
-                            source_db, target_db, strategy, objects_config, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            source_db, target_db, source_schema, target_schema,
+                            strategy, objects_config, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, (
                         data["name"], data.get("description", ""),
                         data.get("source_ds_id"), data.get("target_ds_id"),
                         data["source_db"], data["target_db"],
+                        data.get("source_schema"), data.get("target_schema"),
                         data.get("strategy", "diff"), objects_json, now, now
                     ))
                     conn.commit()
@@ -322,12 +361,13 @@ class AppStorage:
                 cursor.execute("""
                     UPDATE export_plans
                     SET name = ?, description = ?, source_ds_id = ?,
-                        source_db = ?, export_mode = ?, objects_config = ?, updated_at = ?
+                        source_db = ?, source_schema = ?, export_mode = ?, objects_config = ?, updated_at = ?
                     WHERE id = ?
                 """, (
                     data["name"], data.get("description", ""),
                     data.get("source_ds_id"),
-                    data["source_db"], data.get("export_mode", "auto"),
+                    data["source_db"], data.get("source_schema"),
+                    data.get("export_mode", "auto"),
                     objects_json, now, plan_id
                 ))
                 conn.commit()
@@ -341,12 +381,13 @@ class AppStorage:
                     cursor.execute("""
                         UPDATE export_plans
                         SET description = ?, source_ds_id = ?,
-                            source_db = ?, export_mode = ?, objects_config = ?, updated_at = ?
+                            source_db = ?, source_schema = ?, export_mode = ?, objects_config = ?, updated_at = ?
                         WHERE id = ?
                     """, (
                         data.get("description", ""),
                         data.get("source_ds_id"),
-                        data["source_db"], data.get("export_mode", "auto"),
+                        data["source_db"], data.get("source_schema"),
+                        data.get("export_mode", "auto"),
                         objects_json, now, existing_id
                     ))
                     conn.commit()
@@ -355,12 +396,13 @@ class AppStorage:
                     cursor.execute("""
                         INSERT INTO export_plans (
                             name, description, source_ds_id,
-                            source_db, export_mode, objects_config, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            source_db, source_schema, export_mode, objects_config, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, (
                         data["name"], data.get("description", ""),
                         data.get("source_ds_id"),
-                        data["source_db"], data.get("export_mode", "auto"),
+                        data["source_db"], data.get("source_schema"),
+                        data.get("export_mode", "auto"),
                         objects_json, now, now
                     ))
                     conn.commit()

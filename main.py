@@ -1,3 +1,4 @@
+import logging
 import sys
 import os
 from pathlib import Path
@@ -10,12 +11,22 @@ if str(project_root) not in sys.path:
 from PySide6.QtWidgets import QApplication
 from PySide6.QtCore import Qt
 from src.core.config import AppConfig
+from src.core.logging_setup import setup_logging
 from src.gui.main_window import MainWindow
+from src.gui.notify import Notifier
 from src.gui.theme import get_app_icon
+
+logger = logging.getLogger(__name__)
 
 
 def main():
-    # 0. 在 Windows 平台注册专属 AppUserModelID，确保任务栏正确展示自定义应用图标而非 Python 默认图标
+    # 0. 解析命令行开关：--silent 用于开发调试/无人值守场景，抑制所有模态弹窗
+    silent = "--silent" in sys.argv
+    verbose = "--verbose" in sys.argv
+    # 剔除自定义开关，避免被 QApplication 当作未知 Qt 参数处理
+    sys.argv = [a for a in sys.argv if a not in ("--silent", "--verbose")]
+
+    # 0.1 在 Windows 平台注册专属 AppUserModelID，确保任务栏正确展示自定义应用图标而非 Python 默认图标
     if sys.platform == "win32":
         try:
             import ctypes
@@ -25,6 +36,15 @@ def main():
 
     # 1. 初始化便携数据目录结构
     AppConfig.initialize()
+
+    # 1.1 初始化日志与提示层：--silent 或 TMT_SILENT_UI=1 时不再弹出任何错误框
+    setup_logging(verbose=verbose)
+    if silent:
+        Notifier.set_silent(True)
+    logger.info(
+        "应用启动（静默提示模式：%s）",
+        "开启" if Notifier.is_silent() else "关闭",
+    )
 
     # 2. 启用高 DPI 缩放支持
     if hasattr(Qt, 'AA_EnableHighDpiScaling'):

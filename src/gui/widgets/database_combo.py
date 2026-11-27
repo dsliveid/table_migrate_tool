@@ -32,6 +32,13 @@ class DatabaseComboBox(QComboBox):
         super().addItems(texts)
         self._setup_completer()
 
+    def clear_items(self):
+        """清空下拉项与当前选中/输入内容（供数据源切换时重置使用）。"""
+        self.blockSignals(True)
+        self.clear()
+        self.setCurrentIndex(-1)
+        self.blockSignals(False)
+
     def set_databases(self, dbs: List[str], default_text: Optional[str] = None):
         """更新数据库列表并平滑保持当前输入/选中状态
 

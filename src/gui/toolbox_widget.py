@@ -290,6 +290,7 @@ class ToolboxWidget(QWidget):
             features=[
                 "智能增量对比更新 (ALTER TABLE)",
                 "表结构先删后建兜底 (解绑外键)",
+                "仅数据先删后增 (结构不变全量重灌)",
                 "支持表数据同步与 IDENTITY 维护",
                 "视图依赖多轮重试与跨库 SQL 替换"
             ],
