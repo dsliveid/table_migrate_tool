@@ -37,6 +37,8 @@ class BaseDialect:
     system_databases: Tuple[str, ...] = ()
     #: 维护库（创建目标数据库时需要先连的库），None 表示无需切换
     maintenance_database: Optional[str] = None
+    #: 维护库不可用时的回退候选（如 PostgreSQL 的 postgres 库被删除或禁用，可退到 template1）
+    maintenance_fallbacks: Tuple[str, ...] = ()
     #: 是否需要先创建 schema 再创建表（PostgreSQL 需要）
     needs_schema_create: bool = False
     #: 参数占位符风格
@@ -280,6 +282,7 @@ class PostgresDialect(BaseDialect):
     auth_modes = (("sql", "账号密码认证"),)
     system_databases = ("postgres", "template0", "template1")
     maintenance_database = "postgres"
+    maintenance_fallbacks = ("template1",)
     needs_schema_create = True
     param_style = "format"
 

@@ -34,6 +34,15 @@ def main():
         except Exception:
             pass
 
+        # 0.2 把当前控制台代码页切到 UTF-8(65001)，否则终端会按 GBK 解释
+        #     UTF-8 日志字节，中文仍然显示为乱码（如 ▒▒ʼɨ▒▒）。
+        try:
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+            ctypes.windll.kernel32.SetConsoleCP(65001)
+        except Exception:
+            pass
+
     # 1. 初始化便携数据目录结构
     AppConfig.initialize()
 
@@ -41,9 +50,23 @@ def main():
     setup_logging(verbose=verbose)
     if silent:
         Notifier.set_silent(True)
+
+    # 1.2 打印代码版本戳：用于确认「当前跑的到底是不是最新代码」。
+    # 排查「改了没生效」时，这一行是最先要核对的事实依据。
+    _gui_file = Path(__file__).resolve().parent / "src" / "gui" / "main_window.py"
+    try:
+        _gui_mtime = _gui_file.stat().st_mtime
+        _gui_mtime_str = __import__("datetime").datetime.fromtimestamp(
+            _gui_mtime
+        ).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        _gui_mtime_str = "未知"
     logger.info(
-        "应用启动（静默提示模式：%s）",
+        "应用启动（静默提示模式：%s）｜ 诊断埋点=SCAN_DIAG-v2 ｜ "
+        "main_window.py 修改时间=%s ｜ 入口=%s",
         "开启" if Notifier.is_silent() else "关闭",
+        _gui_mtime_str,
+        Path(__file__).resolve(),
     )
 
     # 2. 启用高 DPI 缩放支持

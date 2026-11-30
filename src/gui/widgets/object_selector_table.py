@@ -2,9 +2,11 @@ from typing import List, Dict, Any, Optional, Callable
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
     QPushButton, QTableWidget, QTableWidgetItem, QHeaderView,
-    QComboBox, QAbstractItemView, QMessageBox
+    QComboBox, QAbstractItemView, QMessageBox, QStyledItemDelegate,
+    QStyle, QStyleOptionViewItem, QApplication
 )
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, Signal, QRect
+from PySide6.QtGui import QFontMetrics, QIcon, QPalette
 
 from ..view_sql_dialog import ViewSqlDialog, BatchReplaceViewSqlDialog
 from ..type_mapping_dialog import TypeMappingDialog
@@ -17,6 +19,84 @@ class NoWheelComboBox(QComboBox):
 
     def wheelEvent(self, event):
         event.ignore()
+
+
+class ObjectNameDelegate(QStyledItemDelegate):
+    """「对象全名」列专用委托：按真实可用宽度精确省略。
+
+    Qt 默认委托在计算文本可用宽度时会额外扣掉图标位与若干 margin，
+    往往列里还剩一大段空白就把整段表名吞成省略号。
+    这里改为按绘制时的真实单元格矩形计算：先画背景，再左对齐画图标，
+    最后用 QFontMetrics.elidedText 仅对真正放不下的尾部做省略。
+    """
+
+    H_PADDING = 8   # 与 QSS 中 QTableWidget::item { padding: 4px 8px } 对齐
+    ICON_GAP = 5    # 图标与文字之间的留白
+
+    def paint(self, painter, option, index):
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+
+        widget = opt.widget
+        style = widget.style() if widget is not None else QApplication.style()
+
+        # 1) 先让样式画好背景/选中态（清空 text，避免默认委托提前做省略绘制）
+        bg_opt = QStyleOptionViewItem(opt)
+        bg_opt.text = ""
+        bg_opt.icon = QIcon()
+        painter.save()
+        style.drawControl(QStyle.CE_ItemViewItem, bg_opt, painter, widget)
+        painter.restore()
+
+        text = opt.text
+        if not text:
+            return
+
+        # 2) 扣掉左右内边距，得到文字真正可用的矩形
+        rect = opt.rect.adjusted(self.H_PADDING, 0, -self.H_PADDING, 0)
+
+        # 3) 画图标，并把文字起始位置右移到图标之后
+        icon = opt.icon
+        if not icon.isNull():
+            deco = opt.decorationSize
+            icon_w = deco.width() if deco.isValid() and deco.width() > 0 else 14
+            icon_h = deco.height() if deco.isValid() and deco.height() > 0 else icon_w
+            icon_h = min(icon_h, rect.height())
+            icon_rect = QRect(
+                rect.left(),
+                rect.top() + max((rect.height() - icon_h) // 2, 0),
+                icon_w,
+                icon_h,
+            )
+            mode = QIcon.Normal
+            if not (opt.state & QStyle.State_Enabled):
+                mode = QIcon.Disabled
+            elif opt.state & QStyle.State_Selected:
+                mode = QIcon.Selected
+
+            painter.save()
+            icon.paint(painter, icon_rect, Qt.AlignCenter, mode)
+            painter.restore()
+
+            rect.setLeft(icon_rect.left() + icon_w + self.ICON_GAP)
+
+        if rect.width() <= 0:
+            return
+
+        # 4) 仅在真正放不下时才省略尾部
+        fm = QFontMetrics(opt.font)
+        elided = fm.elidedText(text, Qt.ElideRight, rect.width())
+
+        # 5) 文字颜色：遵循 QSS 的 selection-color / 普通前景色
+        is_selected = bool(opt.state & QStyle.State_Selected)
+        color_role = QPalette.HighlightedText if is_selected else QPalette.Text
+        color = opt.palette.color(color_role)
+
+        painter.save()
+        painter.setFont(opt.font)
+        painter.setPen(color)
+        painter.drawText(rect, Qt.AlignLeft | Qt.AlignVCenter, elided)
+        painter.restore()
 
 
 class ObjectSelectorTable(QWidget):
@@ -118,6 +198,11 @@ class ObjectSelectorTable(QWidget):
         header.setSectionResizeMode(4, QHeaderView.ResizeToContents)
         header.setSectionResizeMode(5, QHeaderView.ResizeToContents)
 
+        # 「对象全名」列改用精确省略委托：只在真正放不下时省略尾部，
+        # 避免 Qt 默认委托在列内还有大段空白时就把表名吞成省略号
+        self._name_delegate = ObjectNameDelegate(self.table)
+        self.table.setItemDelegateForColumn(1, self._name_delegate)
+
         self.table.itemChanged.connect(self._on_item_changed)
         layout.addWidget(self.table)
 
@@ -182,8 +267,11 @@ class ObjectSelectorTable(QWidget):
             self.table.setItem(row, 0, chk_item)
 
             # 1. 对象全名
-            name_item = QTableWidgetItem(f"[{schema}].[{name}]")
+            full_name = f"[{schema}].[{name}]"
+            name_item = QTableWidgetItem(full_name)
             name_item.setIcon(get_icon("table" if obj_type == "TABLE" else "view", "#2563eb" if obj_type == "TABLE" else "#7c3aed", 14))
+            # 列宽不足时单元格文本会被省略号截断，此处始终挂完整名称，悬停即可查看
+            name_item.setToolTip(full_name)
             self.table.setItem(row, 1, name_item)
 
             # 2. 类型标签

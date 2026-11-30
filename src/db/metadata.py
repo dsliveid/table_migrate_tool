@@ -1,5 +1,8 @@
 from dataclasses import dataclass, field
 from typing import List, Dict, Any, Optional, Tuple
+
+import logging
+
 from .connection import DatabaseConnection
 from .dialects import (
     DB_TYPE_MYSQL,
@@ -8,6 +11,8 @@ from .dialects import (
     get_dialect,
     normalize_db_type,
 )
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -160,10 +165,20 @@ class DatabaseMetadataExtractor:
                        None 表示不限制模式（保持历史行为，用于跨模式浏览）。
         """
         if self.db_type == DB_TYPE_MYSQL:
-            return self._list_objects_mysql()
-        if self.db_type == DB_TYPE_POSTGRESQL:
-            return self._list_objects_pg(schema)
-        return self._list_objects_sqlserver(schema)
+            result = self._list_objects_mysql()
+        elif self.db_type == DB_TYPE_POSTGRESQL:
+            result = self._list_objects_pg(schema)
+        else:
+            result = self._list_objects_sqlserver(schema)
+
+        # 诊断埋点：暴露「方言判定」与「模式过滤前后行数」，
+        # 便于定位「重扫看不到表」到底发生在查询层还是过滤层。
+        logger.info(
+            "SCAN_DIAG[meta] list_objects 完成 | 判定方言=%s | 请求模式=%r | "
+            "过滤后返回=%d 个 | 连接库=%r",
+            self.db_type, schema, len(result), getattr(self.conn, "database", "N/A"),
+        )
+        return result
 
     def _list_objects_sqlserver(self, schema: Optional[str] = None) -> List[Dict[str, Any]]:
         sql = """
@@ -197,6 +212,12 @@ class DatabaseMetadataExtractor:
             ORDER BY [type] DESC, [name] ASC
         """
         rows = self.conn.query(sql)
+        logger.info(
+            "SCAN_DIAG[meta-sqlserver] SQL 原始返回 %d 行 | 出现的 schema=%s | 请求过滤 schema=%r",
+            len(rows),
+            sorted({str(r.get("schema")) for r in rows}),
+            schema,
+        )
         return self._filter_by_schema(rows, schema)
 
     def _list_objects_mysql(self, schema: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -210,7 +231,12 @@ class DatabaseMetadataExtractor:
             WHERE table_schema = DATABASE()
             ORDER BY `type` DESC, `name` ASC
         """
-        return self.conn.query(sql)
+        rows = self.conn.query(sql)
+        logger.info(
+            "SCAN_DIAG[meta-mysql] SQL 原始返回 %d 行 | 连接库=%r",
+            len(rows), getattr(self.conn, "database", "N/A"),
+        )
+        return rows
 
     def _list_objects_pg(self, schema: Optional[str] = None) -> List[Dict[str, Any]]:
         sql = """
@@ -225,6 +251,12 @@ class DatabaseMetadataExtractor:
             ORDER BY "type" DESC, "name" ASC
         """
         rows = self.conn.query(sql)
+        logger.info(
+            "SCAN_DIAG[meta-pg] SQL 原始返回 %d 行 | 出现的 schema=%s | 请求过滤 schema=%r",
+            len(rows),
+            sorted({str(r.get("schema")) for r in rows}),
+            schema,
+        )
         return self._filter_by_schema(rows, schema)
 
     @staticmethod

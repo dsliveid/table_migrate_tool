@@ -2,7 +2,11 @@ import time
 import traceback
 from typing import List, Dict, Any, Optional, Callable
 from dataclasses import dataclass
-from .connection import DatabaseConnection
+from .connection import (
+    DatabaseConnection,
+    is_database_already_exists_error,
+    is_database_missing_error,
+)
 from .dialects import (
     DB_TYPE_MYSQL,
     DB_TYPE_POSTGRESQL,
@@ -203,32 +207,74 @@ class MigrationEngine:
         return summary
 
     def _ensure_target_database_exists(self):
-        """检查目标库是否存在，不存在则创建（按目标方言切换维护库）"""
-        dialect = self.target_dialect
-        maintenance_db = dialect.maintenance_database
-        try:
-            # PostgreSQL 的 postgres 库默认存在；MySQL 无需选择维护库
-            if maintenance_db:
-                probe_conn = DatabaseConnection(self.config.target_ds, database=maintenance_db)
-            else:
-                probe_conn = DatabaseConnection(self.config.target_ds, database=None)
+        """检查目标库是否存在，不存在则创建（按目标方言切换维护库）。
 
-            with probe_conn:
-                existing = probe_conn.get_databases()
-                target_db = self.config.target_db
-                found = any(str(x).lower() == target_db.lower() for x in existing)
-                if not found:
-                    self.signals.log("WARN", f"目标端不存在数据库 [{target_db}]，正在自动创建...")
-                    create_sql = dialect.create_database_sql(target_db)
+        设计要点（修复 PG 迁移时误报 WARN 的问题）：
+        1. **优先直连目标库探测**：目标库已存在时直接返回，完全不触碰维护库，
+           避免「实例上没有 postgres 库 / 该账号无权连系统库」这类环境差异
+           产生无意义的警告（旧实现无条件先连维护库，每次迁移都会误报）。
+        2. 仅当直连失败且错误确为「数据库不存在」时，才切到维护库建库。
+        3. 维护库按 `[maintenance_database] + maintenance_fallbacks` 候选链逐个尝试；
+           全部不可用则安静降级为 DEBUG，把最终结果交给后续 target_conn.connect()
+           抛出的真实错误（那里会输出清晰的建库指引）。
+        """
+        target_db = self.config.target_db
+        if not target_db:
+            return
+
+        # 1. 直连目标库探测：已存在则无需任何建库动作
+        try:
+            probe = DatabaseConnection(self.config.target_ds, database=target_db)
+            with probe:
+                self.signals.log("DEBUG", f"目标数据库 [{target_db}] 已存在，跳过建库检查。")
+                return
+        except Exception as direct_err:
+            if not is_database_missing_error(direct_err):
+                # 非「库不存在」类错误（网络/密码/权限等）不在此处处理，
+                # 交由后续 target_conn.connect() 抛出完整清晰的错误提示
+                self.signals.log("DEBUG", f"目标库探测未完成，交由正式连接处理: {direct_err}")
+                return
+            self.signals.log("INFO", f"目标端不存在数据库 [{target_db}]，尝试自动创建...")
+
+        # 2. 切换到维护库执行建库
+        dialect = self.target_dialect
+        candidates = []
+        if dialect.maintenance_database:
+            candidates.append(dialect.maintenance_database)
+        for fb in getattr(dialect, "maintenance_fallbacks", ()) or ():
+            if fb and fb not in candidates:
+                candidates.append(fb)
+
+        create_sql = dialect.create_database_sql(target_db)
+        last_err = None
+        for db_name in (candidates or [None]):
+            try:
+                probe_conn = DatabaseConnection(self.config.target_ds, database=db_name)
+            except Exception as e:
+                last_err = e
+                continue
+            try:
+                with probe_conn:
                     # 部分库（如 MySQL）创建库时不能处于事务中，用 autocommit 方式执行
                     try:
                         probe_conn._conn.autocommit = True
                     except Exception:
                         pass
                     probe_conn.execute(create_sql)
-                    self.signals.log("INFO", f"目标端数据库 [{target_db}] 创建成功。")
-        except Exception as e:
-            self.signals.log("WARN", f"检查/创建目标数据库时提示: {e}")
+                self.signals.log("INFO", f"目标端数据库 [{target_db}] 创建成功。")
+                return
+            except Exception as e:
+                if is_database_already_exists_error(e):
+                    self.signals.log("DEBUG", f"目标端数据库 [{target_db}] 已存在，无需创建。")
+                    return
+                last_err = e
+                self.signals.log("DEBUG", f"经维护库 [{db_name or '(默认)'}] 建库失败: {e}")
+
+        # 3. 建库未成功：安静降级，把结论交给正式连接的错误提示
+        self.signals.log(
+            "DEBUG",
+            f"未能自动创建目标库 [{target_db}]（可能无需创建或权限不足），交由正式连接处理: {last_err}"
+        )
 
     def _resolve_target_schema(self, source_schema: Optional[str] = None) -> Optional[str]:
         """解析某个对象在目标端应落入的模式名。

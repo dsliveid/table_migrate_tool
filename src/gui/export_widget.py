@@ -629,7 +629,13 @@ class ExportWidget(QWidget):
         self._update_step_indicator(step_idx)
 
     def _refresh_datasources(self, load_databases: bool = False):
+        """刷新数据源下拉（保留用户当前选中的数据源，避免被重置为第一项）。"""
         self.all_datasources = self.storage.get_datasources()
+
+        # 先记录刷新前的选中项：否则配置对话框返回后会被强制重置到第 0 项，
+        # 用户后续「重新扫描源库」就会扫到错误的数据源。
+        prev_id = self.combo_src_ds.currentData()
+
         self.combo_src_ds.blockSignals(True)
         self.combo_src_ds.clear()
 
@@ -637,14 +643,23 @@ class ExportWidget(QWidget):
             self.combo_src_ds.addItem(format_datasource_item(ds), ds["id"])
 
         if self.all_datasources:
-            self.combo_src_ds.setCurrentIndex(0)
+            target_idx = 0
+            if prev_id is not None:
+                found = self.combo_src_ds.findData(prev_id)
+                if found >= 0:
+                    target_idx = found
+            self.combo_src_ds.setCurrentIndex(target_idx)
 
         self.combo_src_ds.blockSignals(False)
         self._update_db_type_labels()
 
         if self.all_datasources:
-            if load_databases:
-                self._load_src_databases()
+            # 仅当「原本已有选中项、且刷新后选中项发生变化」才重建库列表；
+            # 初始化（load_databases=False）时不能发起任何真实连接。
+            new_id = self.combo_src_ds.currentData()
+            ds_changed = prev_id is not None and new_id != prev_id
+            if load_databases or ds_changed:
+                self._load_src_databases(reset_db_text=ds_changed)
         else:
             self.combo_src_db.clear_items()
             if getattr(self, "combo_src_schema", None) is not None:
@@ -658,7 +673,9 @@ class ExportWidget(QWidget):
 
     def _on_src_ds_changed(self):
         self._update_db_type_labels()
-        self._load_src_databases()
+        # 数据源变了，旧库名属于另一台服务器，必须丢弃重建，
+        # 否则重新扫描会用新数据源连接旧库名而失败，界面残留旧表。
+        self._load_src_databases(reset_db_text=True)
 
     def _update_db_type_labels(self):
         """同步数据源下拉旁展示的数据库类型徽标。"""
@@ -669,11 +686,19 @@ class ExportWidget(QWidget):
         type_label = datasource_type_label(self._get_selected_ds(combo))
         label.setText(type_label or "-")
 
-    def _load_src_databases(self):
+    def _load_src_databases(self, reset_db_text: bool = False):
+        """加载来源端数据库列表
+
+        :param reset_db_text: 数据源发生切换时置 True，丢弃上一个数据源残留的库名。
+        """
         ds = self._get_selected_ds(self.combo_src_ds)
         if not ds:
             self.combo_src_db.set_databases([])
             return
+
+        if reset_db_text:
+            # 切换数据源后旧库名无意义，清空后由新数据源的真实库列表决定
+            self.combo_src_db.clear_items()
 
         prev_text = self.combo_src_db.currentText().strip()
         try:
@@ -779,31 +804,90 @@ class ExportWidget(QWidget):
         self._load_source_objects(preserve_custom_sql=True)
 
     def _load_source_objects(self, preserve_custom_sql: bool = False):
+        """重新拉取源库对象清单并刷新表格
+
+        :param preserve_custom_sql: True 表示「重新扫描源库」场景，需按对象全名
+            平滑保留用户已做的勾选、迁移模式与自定义 SQL。
+        """
         src_ds = self._get_selected_ds(self.combo_src_ds)
         src_db = self.combo_src_db.currentText().strip()
         src_schema = self._current_source_schema()
+        ds_label = format_datasource_item(src_ds) if src_ds else "(未指定)"
+        schema_label = src_schema or "(默认)"
+
+        if not src_ds or not src_db:
+            logger.warning(
+                "重新扫描源库被拦截：数据源或数据库未选择（数据源=%s，数据库=%r）",
+                ds_label, src_db,
+            )
+            Notifier.warning(
+                self, "提示",
+                "请先在第一页选择有效的来源数据源与数据库，再重新扫描。",
+            )
+            return False
 
         prev_config = None
         if preserve_custom_sql:
-            prev_config = self.object_selector.get_selected_objects()
+            # 用「全部对象配置」而非「仅勾选对象」作为合并基准，
+            # 否则重扫会把用户取消勾选的表重新勾上。
+            prev_config = self.object_selector.get_all_objects_config()
+
+        logger.info(
+            "SCAN_DIAG[0/4] 点击「重新扫描源库」(导出页) | 数据源=%r 类型=%s | 库文本=%r | 模式=%r",
+            (src_ds or {}).get("name"), (src_ds or {}).get("db_type"),
+            src_db, src_schema,
+        )
 
         try:
             with DatabaseConnection(src_ds, database=src_db) as conn:
                 extractor = DatabaseMetadataExtractor(conn)
-                self.loaded_objects = extractor.list_objects(schema=src_schema)
-
-            self.object_selector.set_source_view_fetcher(self._fetch_source_view_raw_ddl)
-            self.object_selector.load_objects(self.loaded_objects, preserve_config=prev_config)
-            self._loaded_ds_key = (src_ds["id"], src_db, src_schema)
-
-            if preserve_custom_sql:
-                Notifier.information(
-                    self, "刷新成功",
-                    f"已重新扫描源库 [{src_db}]，发现 {len(self.loaded_objects)} 个对象，原有自定义设置已平滑保留！"
-                )
+                objects = extractor.list_objects(schema=src_schema)
         except Exception as e:
-            logger.error("无法读取源数据库对象列表：%s", e)
-            Notifier.critical(self, "扫描失败", f"无法读取源数据库对象列表:\n{e}")
+            # 失败必须清空旧清单，避免界面继续展示上一个库的旧表
+            self.loaded_objects = []
+            self.object_selector.load_objects([])
+            self._loaded_ds_key = None
+            logger.error(
+                "SCAN_DIAG[3/4] 扫描失败（已清空旧清单）| 数据源=%s 数据库=%r 模式=%r | %s: %s",
+                ds_label, src_db, src_schema, type(e).__name__, e,
+            )
+            Notifier.critical(
+                self, "扫描失败",
+                f"无法读取源数据库对象列表：\n\n"
+                f"数据源：{ds_label}\n数据库：{src_db or '(未指定)'}\n模式：{schema_label}\n\n"
+                f"错误信息：{e}",
+            )
+            return False
+
+        self.loaded_objects = objects
+        self.object_selector.set_source_view_fetcher(self._fetch_source_view_raw_ddl)
+        self.object_selector.load_objects(self.loaded_objects, preserve_config=prev_config)
+        self._loaded_ds_key = (src_ds["id"], src_db, src_schema)
+        logger.info(
+            "SCAN_DIAG[4/4] 已注入表格(导出页) | 表格行数=%d objects_data=%d | 缓存键=%r",
+            self.object_selector.table.rowCount(),
+            len(self.object_selector.objects_data),
+            self._loaded_ds_key,
+        )
+
+        if not objects:
+            logger.warning(
+                "源库 %s（数据源=%s，模式=%s）未发现任何表或视图",
+                src_db, ds_label, schema_label,
+            )
+            Notifier.warning(
+                self, "未发现任何对象",
+                f"在以下位置未发现任何表或视图：\n\n"
+                f"数据源：{ds_label}\n数据库：{src_db or '(未指定)'}\n模式：{schema_label}\n\n"
+                f"请确认：① 数据库名称是否选中了正确的库；"
+                f"② 模式（Schema）是否正确（SQL Server 通常为 dbo）。",
+            )
+        elif preserve_custom_sql:
+            Notifier.information(
+                self, "刷新成功",
+                f"已重新扫描源库 [{src_db}]，发现 {len(self.loaded_objects)} 个对象，原有自定义设置已平滑保留！"
+            )
+        return True
 
     def _goto_step3(self) -> bool:
         selected = self.object_selector.get_selected_objects()

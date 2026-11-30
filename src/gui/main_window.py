@@ -846,7 +846,9 @@ class MainWindow(QMainWindow):
 
     def _on_src_ds_changed(self):
         self._update_db_type_labels()
-        self._load_src_databases()
+        # 数据源变了，原先的库名属于另一个服务器，必须丢弃重建，
+        # 否则会用新数据源去连旧库名（库不存在 → 扫描失败 → 界面残留旧表）。
+        self._load_src_databases(reset_db_text=True)
 
     def _update_db_type_labels(self):
         """同步来源端/目标端数据源的数据库类型徽标展示。"""
@@ -875,14 +877,21 @@ class MainWindow(QMainWindow):
 
     def _on_tgt_ds_changed(self):
         self._update_db_type_labels()
-        self._load_tgt_databases()
+        self._load_tgt_databases(reset_db_text=True)
 
-    def _load_src_databases(self):
+    def _load_src_databases(self, reset_db_text: bool = False):
+        """加载来源端数据库列表
+
+        :param reset_db_text: 数据源发生切换时置 True，丢弃上一个数据源残留的
+            库名，改由新数据源的真实库列表重新选定。
+        """
         ds = self._get_selected_ds(self.combo_src_ds)
         if not ds:
             self.combo_src_db.set_databases([])
             self._reset_schema_combo(self.combo_src_schema, None)
             return
+        if reset_db_text:
+            self.combo_src_db.clear_items()
         try:
             with DatabaseConnection(ds, database=None) as conn:
                 dbs = conn.get_databases()
@@ -900,12 +909,18 @@ class MainWindow(QMainWindow):
                 non_blocking=True,
             )
 
-    def _load_tgt_databases(self):
+    def _load_tgt_databases(self, reset_db_text: bool = False):
+        """加载目标端数据库列表
+
+        :param reset_db_text: 数据源发生切换时置 True，丢弃上一个数据源残留的库名。
+        """
         ds = self._get_selected_ds(self.combo_tgt_ds)
         if not ds:
             self.combo_tgt_db.set_databases([])
             self._reset_schema_combo(self.combo_tgt_schema, None)
             return
+        if reset_db_text:
+            self.combo_tgt_db.clear_items()
         try:
             with DatabaseConnection(ds, database=None) as conn:
                 dbs = conn.get_databases()
@@ -997,41 +1012,159 @@ class MainWindow(QMainWindow):
         target_db_type: Optional[str] = None,
         src_schema: Optional[str] = None,
     ) -> bool:
-        """从源数据库拉取表与视图对象清单并注入到选择器中"""
+        """从源数据库拉取表与视图对象清单并注入到选择器中
+
+        契约：表格中呈现的对象必须始终与「本次扫描目标」一致。
+        因此扫描失败时会清空旧清单，避免重扫/切换库后界面仍残留上一个库的表，
+        让用户误以为「扫描成功但没变化」。
+        """
         if src_schema is None:
             src_schema = self._current_source_schema()
+        ds_label = format_datasource_item(src_ds) if src_ds else "(未指定)"
+        schema_label = src_schema or "(默认)"
+
+        # ---------------- 诊断埋点（SCAN_DIAG，排查「重扫不生效」专用） ----------------
+        combo = getattr(self, "combo_src_db", None)
+        logger.info(
+            "SCAN_DIAG[1/4] 开始扫描 | 数据源id=%s 名称=%r 类型=%s host=%r port=%s | "
+            "数据库参数=%r | 模式=%r | 库下拉项数=%s 当前文本=%r | 表格原有行数=%s",
+            (src_ds or {}).get("id"), (src_ds or {}).get("name"),
+            (src_ds or {}).get("db_type"), (src_ds or {}).get("host"),
+            (src_ds or {}).get("port"),
+            src_db, src_schema,
+            combo.count() if combo is not None else "N/A",
+            combo.currentText() if combo is not None else "N/A",
+            self.object_selector.table.rowCount(),
+        )
+
+        def _fetch_view_sql(schema: str, name: str) -> str:
+            with DatabaseConnection(src_ds, database=src_db) as c:
+                ext = DatabaseMetadataExtractor(c)
+                v_meta = ext.extract_view(schema, name)
+                return v_meta.definition
+
+        def _fetch_columns(schema: str, name: str):
+            with DatabaseConnection(src_ds, database=src_db) as c:
+                ext = DatabaseMetadataExtractor(c)
+                table_meta = ext.extract_table(schema, name)
+                return table_meta.columns
+
         try:
             with DatabaseConnection(src_ds, database=src_db) as conn:
                 extractor = DatabaseMetadataExtractor(conn)
-                objects = extractor.list_objects(schema=src_schema)
-                self.loaded_objects = objects
-
-                def _fetch_view_sql(schema: str, name: str) -> str:
-                    with DatabaseConnection(src_ds, database=src_db) as c:
-                        ext = DatabaseMetadataExtractor(c)
-                        v_meta = ext.extract_view(schema, name)
-                        return v_meta.definition
-
-                def _fetch_columns(schema: str, name: str):
-                    with DatabaseConnection(src_ds, database=src_db) as c:
-                        ext = DatabaseMetadataExtractor(c)
-                        table_meta = ext.extract_table(schema, name)
-                        return table_meta.columns
-
-                self.object_selector.set_source_view_fetcher(_fetch_view_sql)
-                self.object_selector.set_column_fetcher(_fetch_columns)
-                # 同步源/目标数据库类型，供表结构对照做跨库类型映射
-                self.object_selector.set_db_types(
-                    (src_ds or {}).get("db_type", "sqlserver"),
-                    target_db_type or self._current_target_db_type(),
+                # 记录「真正连上的是哪个库」，防止参数正确但连接落到默认库
+                logger.info(
+                    "SCAN_DIAG[2/4] 连接就绪 | 实际连接库=%r 方言类型=%r 抽取器类型=%r",
+                    getattr(conn, "database", "N/A"),
+                    getattr(conn, "db_type", "N/A"),
+                    getattr(extractor, "db_type", "N/A"),
                 )
-                self.object_selector.load_objects(objects, preserve_config=preserve_config)
-                self._loaded_ds_key = (src_ds["id"], src_db, src_schema)
-                return True
+                objects = extractor.list_objects(schema=src_schema)
         except Exception as e:
-            logger.error("无法提取数据库 [%s] 元数据：%s", src_db, e)
-            Notifier.critical(self, "读取数据库对象失败", f"无法提取数据库 [{src_db}] 元数据: {e}")
+            # 失败必须清空旧清单，杜绝界面残留上一个库的旧对象
+            rows_before = self.object_selector.table.rowCount()
+            self.loaded_objects = []
+            self.object_selector.load_objects([])
+            self._loaded_ds_key = None
+            logger.error(
+                "SCAN_DIAG[3/4] 扫描失败（已清空旧清单 %d 行）| 数据源=%s 数据库=%r 模式=%r | "
+                "%s: %s",
+                rows_before, ds_label, src_db, src_schema,
+                type(e).__name__, e,
+            )
+            Notifier.critical(
+                self, "读取数据库对象失败",
+                f"无法提取数据库对象元数据：\n\n"
+                f"数据源：{ds_label}\n数据库：{src_db or '(未指定)'}\n模式：{schema_label}\n\n"
+                f"错误信息：{e}",
+            )
             return False
+
+        # 记录 SQL 层真实返回的内容（数量 + 前若干个名字 + 涉及的模式集合）
+        sample = [f"[{o.get('schema')}].[{o.get('name')}]" for o in objects[:8]]
+        schemas_in_result = sorted({str(o.get("schema")) for o in objects})
+        logger.info(
+            "SCAN_DIAG[3/4] 元数据查询返回 %d 个对象 | 样例=%s | 结果中出现的模式=%s",
+            len(objects), sample, schemas_in_result,
+        )
+
+        # UI 注入阶段：必须纳入异常保护。
+        # Qt 会吞掉槽函数里的异常，若不在此捕获，渲染出错时界面会静默保留旧表，
+        # 表现为「点了重新扫描但表格毫无变化」，且没有任何报错线索。
+        old_objects = self.loaded_objects
+        old_key = self._loaded_ds_key
+        try:
+            self.loaded_objects = objects
+            self.object_selector.set_source_view_fetcher(_fetch_view_sql)
+            self.object_selector.set_column_fetcher(_fetch_columns)
+            # 同步源/目标数据库类型，供表结构对照做跨库类型映射
+            self.object_selector.set_db_types(
+                (src_ds or {}).get("db_type", "sqlserver"),
+                target_db_type or self._current_target_db_type(),
+            )
+            self.object_selector.load_objects(objects, preserve_config=preserve_config)
+        except Exception as e:
+            # 回滚到注入前状态，避免界面处于「数据与表格不一致」的中间态
+            self.loaded_objects = old_objects
+            self._loaded_ds_key = old_key
+            logger.exception(
+                "SCAN_DIAG[4/4] 表格渲染失败 | 数据源=%s 数据库=%r 模式=%r 待渲染对象数=%d | "
+                "%s: %s",
+                ds_label, src_db, src_schema, len(objects),
+                type(e).__name__, e,
+            )
+            Notifier.critical(
+                self, "界面刷新失败",
+                f"已成功读取到 {len(objects)} 个对象，但刷新表格时出错：\n\n"
+                f"数据源：{ds_label}\n数据库：{src_db or '(未指定)'}\n模式：{schema_label}\n\n"
+                f"错误信息：{type(e).__name__}: {e}",
+            )
+            return False
+
+        self._loaded_ds_key = (src_ds["id"], src_db, src_schema)
+
+        # 统计「表格真实可见行数」——这正是用户眼睛看到的数量。
+        # 若与 objects 数量不一致，说明表格处于隐藏行/过滤状态（最常见：没重置搜索框）。
+        total_rows = self.object_selector.table.rowCount()
+        visible_rows = sum(
+            1 for r in range(total_rows) if not self.object_selector.table.isRowHidden(r)
+        )
+        search_text = getattr(self.object_selector, "edit_search", None)
+        search_kw = search_text.text() if search_text is not None else ""
+        logger.info(
+            "SCAN_DIAG[4/4] 已注入表格 | 扫描结果=%d 表格行数=%d 可见行数=%d | "
+            "搜索过滤词=%r | 缓存键=%r",
+            len(objects), total_rows, visible_rows, search_kw, self._loaded_ds_key,
+        )
+        if visible_rows < total_rows:
+            logger.warning(
+                "SCAN_DIAG[4/4] 表格存在被隐藏的行！共 %d 行中有 %d 行不可见，"
+                "搜索过滤词=%r。用户看到的对象数会少于实际扫描结果。",
+                total_rows, total_rows - visible_rows, search_kw,
+            )
+        elif search_kw:
+            # 重建表格会重置隐藏状态，但搜索框里的旧过滤词仍然保留着。
+            # 这会让人误以为「过滤生效」而实际全部可见，属于易混淆的界面状态。
+            logger.warning(
+                "SCAN_DIAG[4/4] 搜索框残留旧过滤词=%r，但表格已重建为全部可见（%d 行）；"
+                "该过滤词对本次结果未生效，请清空搜索框或重新输入以免误判。",
+                search_kw, total_rows,
+            )
+
+        if not objects:
+            logger.warning(
+                "源库 %s（数据源=%s，模式=%s）未发现任何表或视图；"
+                "若该库确实有表，请检查上方 SCAN_DIAG 日志中的「实际连接库」与「模式」是否正确",
+                src_db, ds_label, schema_label,
+            )
+            Notifier.warning(
+                self, "未发现任何对象",
+                f"在以下位置未发现任何表或视图：\n\n"
+                f"数据源：{ds_label}\n数据库：{src_db or '(未指定)'}\n模式：{schema_label}\n\n"
+                f"请确认：① 数据库名称是否选中了正确的库；"
+                f"② 模式（Schema）是否正确（SQL Server 通常为 dbo）。",
+            )
+        return True
 
     def _goto_step2(self) -> bool:
         src_ds = self._get_selected_ds(self.combo_src_ds)
@@ -1050,6 +1183,13 @@ class MainWindow(QMainWindow):
             return False
 
         current_key = (src_ds["id"], src_db, self._current_source_schema())
+        # 诊断埋点：缓存键对比是「进入步骤2却不重新拉取」的唯一开关
+        logger.info(
+            "SCAN_DIAG[goto2] 缓存键对比 | 已有=%r 本次=%r 命中缓存=%s 表格有对象=%s",
+            self._loaded_ds_key, current_key,
+            self._loaded_ds_key == current_key,
+            self.object_selector.has_objects(),
+        )
         # 如果来源数据源、库与模式均未变，且已经载入过对象，完整保留用户已做的所有勾选、模式与SQL调整直接进入步骤2
         if self._loaded_ds_key == current_key and self.object_selector.has_objects():
             # 目标库类型可能已变更，需同步给结构对照模块
@@ -1072,7 +1212,16 @@ class MainWindow(QMainWindow):
         """步骤2中手动重新扫描源库并保留现有规则与SQL自定义"""
         src_ds = self._get_selected_ds(self.combo_src_ds)
         src_db = self.combo_src_db.currentText().strip()
+        # 诊断埋点：确认按钮真的被触发，并记录点击瞬间的界面状态
+        logger.info(
+            "SCAN_DIAG[0/4] 点击「重新扫描源库」 | 数据源=%r 库文本=%r 模式=%r 当前步骤=%s",
+            (src_ds or {}).get("name"), src_db,
+            self._current_source_schema(), self._current_step_idx,
+        )
         if not src_ds or not src_db:
+            logger.warning(
+                "SCAN_DIAG[0/4] 重扫被拦截：数据源未选择或库文本为空"
+            )
             Notifier.warning(self, "提示", "请先在第一步选择有效的来源数据源与数据库！")
             return
 

@@ -19,6 +19,40 @@ _LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 _configured = False
 
 
+def _make_utf8_stream(stream):
+    """让控制台日志以 UTF-8 输出，规避 Windows 默认 GBK 编码导致的中文乱码。
+
+    实现要点：
+    1. 优先用 ``reconfigure`` 就地改写原流编码。这样不产生新对象，既不会在 GC 时
+       误关底层缓冲区，也不会干扰其他直接使用 ``sys.stdout/stderr`` 的代码；
+    2. ``errors="replace"`` 保证即便编码异常也只会显示替代字符，绝不会抛
+       UnicodeEncodeError 把日志本身打断；
+    3. 任何失败都安静退回原流，日志系统绝不能因为编码问题而让应用启动失败。
+    """
+    if stream is None:
+        return sys.stderr
+    try:
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
+            return stream
+    except Exception:  # pragma: no cover - 极端环境下不影响应用启动
+        pass
+
+    # 兜底：老式流没有 reconfigure 时，基于其缓冲区重建一个 UTF-8 包装
+    buffer = getattr(stream, "buffer", None)
+    if buffer is None:
+        return stream
+    try:
+        import io
+
+        return io.TextIOWrapper(
+            buffer, encoding="utf-8", errors="replace", line_buffering=True
+        )
+    except Exception:  # pragma: no cover
+        return stream
+
+
 def setup_logging(verbose: bool = False, level: Optional[int] = None) -> logging.Logger:
     """初始化全局日志（幂等，可重复调用）。
 
@@ -39,7 +73,9 @@ def setup_logging(verbose: bool = False, level: Optional[int] = None) -> logging
     formatter = logging.Formatter(_LOG_FORMAT)
 
     # 1) 控制台输出：开发调试时直接可见，避免依赖模态弹窗
-    console = logging.StreamHandler(sys.stderr)
+    #    Windows 控制台默认编码为 GBK(cp936)，直接写中文会变成乱码（如 ▒▒ʼɨ▒▒）。
+    #    这里优先复用原有缓冲区、把流按 UTF-8 重建；失败则退回可容错的控制台流。
+    console = logging.StreamHandler(_make_utf8_stream(sys.stderr))
     console.setFormatter(formatter)
     root.addHandler(console)
 

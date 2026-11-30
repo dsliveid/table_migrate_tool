@@ -58,6 +58,45 @@ def parse_db_exception(exc: Exception) -> Tuple[Optional[int], str]:
     return code, full_text
 
 
+def _is_pg_database_missing(code, lower_text: str) -> bool:
+    """判断 PostgreSQL 错误文本是否确为「指定数据库不存在」。
+
+    注意：不能用裸的 ``"does not exist" in text`` 判断——PG 的
+    ``role "xxx" does not exist``（账号不存在）、``function ... does not exist``
+    等同样包含该短语，泛匹配会把它们误报成「数据库不存在」。
+    """
+    if code is not None and str(code).lower() == "3d000":
+        return True
+    return bool(re.search(r'database\s+["\']?[^"\'\s]+["\']?\s+does not exist', lower_text))
+
+
+def is_database_missing_error(exc: Exception) -> bool:
+    """判断连接异常是否属于「目标数据库不存在」类错误（此类错误可尝试自动建库）。"""
+    code, full_text = parse_db_exception(exc)
+    lower_text = full_text.lower()
+    code_s = str(code).lower() if code is not None else ""
+    if code_s in ("3d000", "1049", "4060"):
+        return True
+    if "unknown database" in lower_text or "cannot open database" in lower_text:
+        return True
+    if _is_pg_database_missing(code, lower_text):
+        return True
+    return False
+
+
+def is_database_already_exists_error(exc: Exception) -> bool:
+    """判断建库异常是否属于「数据库已存在」（并发/竞态下无需再次创建）。"""
+    code, full_text = parse_db_exception(exc)
+    lower_text = full_text.lower()
+    code_s = str(code).lower() if code is not None else ""
+    if code_s in ("42p04", "1007", "1801"):
+        return True
+    if "already exists" in lower_text and "database" in lower_text:
+        return True
+    # MySQL 1007 的文案是 "Can't create database 'x'; database exists"（非 already exists）
+    return "database exists" in lower_text
+
+
 def format_connection_error(
     exc: Exception,
     ds_config: Optional[Dict[str, Any]] = None,
@@ -133,7 +172,7 @@ def _format_pg_error(exc, host, port, user, target_db, code, lower_text) -> str:
             f"• 密码或账号核对：请检查登录用户名与密码是否正确；\n"
             f"• 认证配置：请核对服务端 pg_hba.conf 中对应主机的认证方式是否为 md5/scram-sha-256。"
         )
-    if "3d000" in lower_text or "does not exist" in lower_text:
+    if _is_pg_database_missing(code, lower_text):
         return (
             f"链接失败或者密码错误：指定的数据库 [{target_db}] 不存在。\n"
             f"• 请检查数据库名称是否拼写正确；\n"
