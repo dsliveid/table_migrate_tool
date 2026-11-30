@@ -6,6 +6,8 @@ __pycache__/
 # Distribution / packaging
 build/
 dist/
+# PyInstaller 打包时自动生成的 spec（内含本机绝对路径，每次构建都会被重写）
+*.spec
 
 # Environments
 .env
