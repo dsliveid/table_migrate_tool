@@ -15,7 +15,25 @@ from .dialects import (
     normalize_db_type,
 )
 from .metadata import DatabaseMetadataExtractor, TableMetadata, ViewMetadata
+from .textcodec import normalize_cell
 from .generator import DDLGenerator
+
+
+_TEXT_TYPE_HINTS = (
+    "char", "text", "clob", "string", "varchar", "nvarchar", "nchar", "ntext",
+    "enum", "set", "uuid", "json", "xml", "citext", "name",
+)
+
+
+def _is_text_column(col: Any) -> bool:
+    """判断某列是否属于「文本类」列（决定 bytes 是否应尝试解码为字符串）。"""
+    data_type = str(getattr(col, "data_type", "") or "").lower()
+    if not data_type:
+        return False
+    # 显式排除二进制类
+    if data_type in ("binary", "varbinary", "blob", "bytea", "image", "bit", "boolean"):
+        return False
+    return any(hint in data_type for hint in _TEXT_TYPE_HINTS)
 
 
 @dataclass
@@ -538,6 +556,11 @@ class MigrationEngine:
         if not col_names:
             return 0
 
+        # 文本列判定：仅对这些列做「bytes → 文本」的兜底解码，二进制列原样透传
+        text_cols = {
+            col.name for col in table.columns
+            if _is_text_column(col)
+        }
         # 列名来源于源表，需尊重源表中该列的自增属性
         source_col_map = {col.name: col for col in table.columns}
         has_identity = any(
@@ -598,13 +621,18 @@ class MigrationEngine:
                     if not rows:
                         break
 
-                    # 将 row 字典转换为按字段顺序的值元组
+                    # 将 row 字典转换为按字段顺序的值元组（并做编码纠偏，杜绝乱码入库）
                     val_tuples = []
                     for r in rows:
                         if isinstance(r, dict):
-                            val_tuples.append(tuple(r[c] for c in col_names))
+                            val_tuples.append(tuple(
+                                normalize_cell(r[c], c in text_cols) for c in col_names
+                            ))
                         else:
-                            val_tuples.append(tuple(r))
+                            val_tuples.append(tuple(
+                                normalize_cell(v, col in text_cols)
+                                for v, col in zip(r, col_names)
+                            ))
 
                     tgt_cursor.executemany(insert_sql, val_tuples)
                     tgt_conn._conn.commit()

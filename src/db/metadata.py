@@ -4,6 +4,7 @@ from typing import List, Dict, Any, Optional, Tuple
 import logging
 
 from .connection import DatabaseConnection
+from .textcodec import fix_mojibake, smart_decode_bytes
 from .dialects import (
     DB_TYPE_MYSQL,
     DB_TYPE_POSTGRESQL,
@@ -135,19 +136,18 @@ def _safe_int(val: Any, default: int = 1) -> int:
 
 
 def _safe_str(val: Any) -> Optional[str]:
-    """安全解析字符串，兼容 bytes 各种编码及 None"""
+    """安全解析字符串，兼容 bytes 各种编码及 None。
+
+    解码顺序刻意把 latin-1 放到最后：latin-1 永不报错，一旦提前兜底，
+    中文（GBK/UTF-8）字节会被解成 ``Ò»°ã...`` 形态的乱码并写进目标库。
+    """
     if val is None:
         return None
     if isinstance(val, str):
-        return val
+        return fix_mojibake(val)
     if isinstance(val, bytes):
-        for enc in ("utf-8", "gbk", "latin1"):
-            try:
-                return val.decode(enc)
-            except Exception:
-                continue
-        return str(val)
-    return str(val)
+        return smart_decode_bytes(val)
+    return fix_mojibake(str(val))
 
 
 class DatabaseMetadataExtractor:

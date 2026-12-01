@@ -10,6 +10,7 @@ from .dialects import (
     get_dialect_by_config,
     normalize_db_type,
 )
+from .textcodec import sanitize_row
 
 
 def parse_db_exception(exc: Exception) -> Tuple[Optional[int], str]:
@@ -435,7 +436,12 @@ class DatabaseConnection:
         return sql, params
 
     def query(self, sql: str, params: Optional[Tuple] = None) -> List[Dict[str, Any]]:
-        """执行查询并返回字典列表"""
+        """执行查询并返回字典列表
+
+        返回值统一做编码纠偏：某些驱动会把 GBK/UTF-8 中文按 latin-1 解出
+        ``Ò»°ã´¦·½`` 这类乱码，若原样透传，表名/列名/别名会一路乱到目标库。
+        纠偏对正常文本是幂等的（仅当能还原出中文字符才采纳）。
+        """
         if not self._conn:
             self.connect()
         cursor = self._conn.cursor()
@@ -451,9 +457,11 @@ class DatabaseConnection:
                 columns = [col[0] if col[0] else f"col_{i}" for i, col in enumerate(cursor.description)]
                 rows = cursor.fetchall()
                 if rows and isinstance(rows[0], dict):
-                    return rows
+                    return [sanitize_row(r) for r in rows]
                 else:
-                    return [dict(zip(columns, row)) for row in rows]
+                    return [
+                        sanitize_row(dict(zip(columns, row))) for row in rows
+                    ]
             return []
         finally:
             try:
